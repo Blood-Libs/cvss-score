@@ -1,0 +1,1023 @@
+/// CVSS v2.0 metrics, vector parsing, Base/Temporal/Environmental scoring,
+/// and canonical zero-allocation serialization.
+///
+/// Full semantic parity with `RustSec/cvss` `3.0.0` (`src/v2/`):
+/// - Case-sensitive metric names (`AV`, `AC`, `Au`, `C`, `I`, `A`, `E`, `RL`, `RC`,
+///   `CDP`, `TD`, `CR`, `IR`, `AR`) and values.
+/// - All 6 base metrics mandatory (`AV`, `AC`, `Au`, `C`, `I`, `A`); duplicate rejection.
+/// - Exact CVSS v2.0 Base, Temporal, and Environmental equations (including unclamped
+///   intermediate adjusted temporal score and NIST v2 severity mapping).
+/// - Zero heap allocations in `parse_v2_bytes`, `parse_v2_bytes_range`, `format_v2_into`,
+///   and all scoring methods.
+namespace cvss_score
+
+// ---------------------------------------------------------------------------
+// CVSS v2.0 Metric Type Enum
+// ---------------------------------------------------------------------------
+
+/// CVSS v2.0 metric identifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2MetricType {
+    /// Availability Impact (`A`).
+    A
+    /// Access Complexity (`AC`).
+    AC
+    /// Access Vector (`AV`).
+    AV
+    /// Authentication (`Au`).
+    Au
+    /// Confidentiality Impact (`C`).
+    C
+    /// Integrity Impact (`I`).
+    I
+    /// Exploitability (`E`).
+    E
+    /// Remediation Level (`RL`).
+    RL
+    /// Report Confidence (`RC`).
+    RC
+    /// Collateral Damage Potential (`CDP`).
+    CDP
+    /// Target Distribution (`TD`).
+    TD
+    /// Confidentiality Requirement (`CR`).
+    CR
+    /// Integrity Requirement (`IR`).
+    IR
+    /// Availability Requirement (`AR`).
+    AR
+}
+
+/// Canonical acronym for a CVSS v2.0 metric.
+pub fn V2MetricType.name(m: V2MetricType) -> str {
+    match m {
+        .A => "A",
+        .AC => "AC",
+        .Au => "Au",
+        .AV => "AV",
+        .C => "C",
+        .I => "I",
+        .E => "E",
+        .RL => "RL",
+        .RC => "RC",
+        .CDP => "CDP",
+        .TD => "TD",
+        .CR => "CR",
+        .IR => "IR",
+        .AR => "AR",
+    }
+}
+
+/// Official FIRST description for a CVSS v2.0 metric.
+pub fn V2MetricType.description(m: V2MetricType) -> str {
+    match m {
+        .A => "Availability Impact",
+        .AC => "Access Complexity",
+        .Au => "Authentication",
+        .AV => "Access Vector",
+        .C => "Confidentiality Impact",
+        .I => "Integrity Impact",
+        .E => "Exploitability",
+        .RL => "Remediation Level",
+        .RC => "Report Confidence",
+        .CDP => "Collateral Damage Potential",
+        .TD => "Target Distribution",
+        .CR => "Confidentiality Requirement",
+        .IR => "Integrity Requirement",
+        .AR => "Availability Requirement",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v2.0 Metric Value Enums
+// ---------------------------------------------------------------------------
+
+/// CVSS v2.0 Access Vector (`AV`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2AccessVector {
+    /// Local (`L`, weight `0.395`).
+    Local
+    /// Adjacent Network (`A`, weight `0.646`).
+    AdjacentNetwork
+    /// Network (`N`, weight `1.0`).
+    Network
+}
+
+@inline(always)
+pub fn V2AccessVector.score(v: V2AccessVector) -> f64 {
+    match v {
+        .Local => 0.395,
+        .AdjacentNetwork => 0.646,
+        .Network => 1.0,
+    }
+}
+
+@inline(always)
+pub fn V2AccessVector.as_str(v: V2AccessVector) -> str {
+    match v {
+        .Local => "L",
+        .AdjacentNetwork => "A",
+        .Network => "N",
+    }
+}
+
+@inline(always)
+priv fn v2_av_byte(v: V2AccessVector) -> u8 {
+    match v {
+        .Local => 0x4Cu8,
+        .AdjacentNetwork => 0x41u8,
+        .Network => 0x4Eu8,
+    }
+}
+
+/// CVSS v2.0 Access Complexity (`AC`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2AccessComplexity {
+    /// High (`H`, weight `0.35`).
+    High
+    /// Medium (`M`, weight `0.61`).
+    Medium
+    /// Low (`L`, weight `0.71`).
+    Low
+}
+
+@inline(always)
+pub fn V2AccessComplexity.score(v: V2AccessComplexity) -> f64 {
+    match v {
+        .High => 0.35,
+        .Medium => 0.61,
+        .Low => 0.71,
+    }
+}
+
+@inline(always)
+pub fn V2AccessComplexity.as_str(v: V2AccessComplexity) -> str {
+    match v {
+        .High => "H",
+        .Medium => "M",
+        .Low => "L",
+    }
+}
+
+@inline(always)
+priv fn v2_ac_byte(v: V2AccessComplexity) -> u8 {
+    match v {
+        .High => 0x48u8,
+        .Medium => 0x4Du8,
+        .Low => 0x4Cu8,
+    }
+}
+
+/// CVSS v2.0 Authentication (`Au`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2Authentication {
+    /// Multiple (`M`, weight `0.45`).
+    Multiple
+    /// Single (`S`, weight `0.56`).
+    Single
+    /// None (`N`, weight `0.704`).
+    None
+}
+
+@inline(always)
+pub fn V2Authentication.score(v: V2Authentication) -> f64 {
+    match v {
+        .Multiple => 0.45,
+        .Single => 0.56,
+        .None => 0.704,
+    }
+}
+
+@inline(always)
+pub fn V2Authentication.as_str(v: V2Authentication) -> str {
+    match v {
+        .Multiple => "M",
+        .Single => "S",
+        .None => "N",
+    }
+}
+
+@inline(always)
+priv fn v2_au_byte(v: V2Authentication) -> u8 {
+    match v {
+        .Multiple => 0x4Du8,
+        .Single => 0x53u8,
+        .None => 0x4Eu8,
+    }
+}
+
+/// CVSS v2.0 Confidentiality / Integrity / Availability Impact (`C`, `I`, `A`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2Impact {
+    /// None (`N`, weight `0.0`).
+    None
+    /// Partial (`P`, weight `0.275`).
+    Partial
+    /// Complete (`C`, weight `0.660`).
+    Complete
+}
+
+@inline(always)
+pub fn V2Impact.score(v: V2Impact) -> f64 {
+    match v {
+        .None => 0.0,
+        .Partial => 0.275,
+        .Complete => 0.660,
+    }
+}
+
+@inline(always)
+pub fn V2Impact.as_str(v: V2Impact) -> str {
+    match v {
+        .None => "N",
+        .Partial => "P",
+        .Complete => "C",
+    }
+}
+
+@inline(always)
+priv fn v2_impact_byte(v: V2Impact) -> u8 {
+    match v {
+        .None => 0x4Eu8,
+        .Partial => 0x50u8,
+        .Complete => 0x43u8,
+    }
+}
+
+/// CVSS v2.0 Temporal Exploitability (`E`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2Exploitability {
+    /// Unproven (`U`, weight `0.85`).
+    Unproven
+    /// Proof-of-Concept (`POC`, weight `0.9`).
+    ProofOfConcept
+    /// Functional (`F`, weight `0.95`).
+    Functional
+    /// High (`H`, weight `1.0`).
+    High
+    /// Not Defined (`ND`, weight `1.0`).
+    NotDefined
+}
+
+@inline(always)
+pub fn V2Exploitability.score(v: V2Exploitability) -> f64 {
+    match v {
+        .Unproven => 0.85,
+        .ProofOfConcept => 0.9,
+        .Functional => 0.95,
+        .High => 1.0,
+        .NotDefined => 1.0,
+    }
+}
+
+@inline(always)
+pub fn V2Exploitability.as_str(v: V2Exploitability) -> str {
+    match v {
+        .Unproven => "U",
+        .ProofOfConcept => "POC",
+        .Functional => "F",
+        .High => "H",
+        .NotDefined => "ND",
+    }
+}
+
+/// CVSS v2.0 Temporal Remediation Level (`RL`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2RemediationLevel {
+    /// Official Fix (`OF`, weight `0.87`).
+    OfficialFix
+    /// Temporary Fix (`TF`, weight `0.90`).
+    TemporaryFix
+    /// Workaround (`W`, weight `0.95`).
+    Workaround
+    /// Unavailable (`U`, weight `1.0`).
+    Unavailable
+    /// Not Defined (`ND`, weight `1.0`).
+    NotDefined
+}
+
+@inline(always)
+pub fn V2RemediationLevel.score(v: V2RemediationLevel) -> f64 {
+    match v {
+        .OfficialFix => 0.87,
+        .TemporaryFix => 0.90,
+        .Workaround => 0.95,
+        .Unavailable => 1.0,
+        .NotDefined => 1.0,
+    }
+}
+
+@inline(always)
+pub fn V2RemediationLevel.as_str(v: V2RemediationLevel) -> str {
+    match v {
+        .OfficialFix => "OF",
+        .TemporaryFix => "TF",
+        .Workaround => "W",
+        .Unavailable => "U",
+        .NotDefined => "ND",
+    }
+}
+
+/// CVSS v2.0 Temporal Report Confidence (`RC`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2ReportConfidence {
+    /// Unconfirmed (`UC`, weight `0.90`).
+    Unconfirmed
+    /// Uncorroborated (`UR`, weight `0.95`).
+    Uncorroborated
+    /// Confirmed (`C`, weight `1.0`).
+    Confirmed
+    /// Not Defined (`ND`, weight `1.0`).
+    NotDefined
+}
+
+@inline(always)
+pub fn V2ReportConfidence.score(v: V2ReportConfidence) -> f64 {
+    match v {
+        .Unconfirmed => 0.90,
+        .Uncorroborated => 0.95,
+        .Confirmed => 1.0,
+        .NotDefined => 1.0,
+    }
+}
+
+@inline(always)
+pub fn V2ReportConfidence.as_str(v: V2ReportConfidence) -> str {
+    match v {
+        .Unconfirmed => "UC",
+        .Uncorroborated => "UR",
+        .Confirmed => "C",
+        .NotDefined => "ND",
+    }
+}
+
+/// CVSS v2.0 Environmental Collateral Damage Potential (`CDP`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2CollateralDamagePotential {
+    /// None (`N`, weight `0.0`).
+    None
+    /// Low (`L`, weight `0.1`).
+    Low
+    /// Low-Medium (`LM`, weight `0.3`).
+    LowMedium
+    /// Medium-High (`MH`, weight `0.4`).
+    MediumHigh
+    /// High (`H`, weight `0.5`).
+    High
+    /// Not Defined (`ND`, weight `0.0`).
+    NotDefined
+}
+
+@inline(always)
+pub fn V2CollateralDamagePotential.score(v: V2CollateralDamagePotential) -> f64 {
+    match v {
+        .None => 0.0,
+        .Low => 0.1,
+        .LowMedium => 0.3,
+        .MediumHigh => 0.4,
+        .High => 0.5,
+        .NotDefined => 0.0,
+    }
+}
+
+@inline(always)
+pub fn V2CollateralDamagePotential.as_str(v: V2CollateralDamagePotential) -> str {
+    match v {
+        .None => "N",
+        .Low => "L",
+        .LowMedium => "LM",
+        .MediumHigh => "MH",
+        .High => "H",
+        .NotDefined => "ND",
+    }
+}
+
+/// CVSS v2.0 Environmental Target Distribution (`TD`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2TargetDistribution {
+    /// None (`N`, weight `0.0`).
+    None
+    /// Low (`L`, weight `0.25`).
+    Low
+    /// Medium (`M`, weight `0.75`).
+    Medium
+    /// High (`H`, weight `1.0`).
+    High
+    /// Not Defined (`ND`, weight `1.0`).
+    NotDefined
+}
+
+@inline(always)
+pub fn V2TargetDistribution.score(v: V2TargetDistribution) -> f64 {
+    match v {
+        .None => 0.0,
+        .Low => 0.25,
+        .Medium => 0.75,
+        .High => 1.0,
+        .NotDefined => 1.0,
+    }
+}
+
+@inline(always)
+pub fn V2TargetDistribution.as_str(v: V2TargetDistribution) -> str {
+    match v {
+        .None => "N",
+        .Low => "L",
+        .Medium => "M",
+        .High => "H",
+        .NotDefined => "ND",
+    }
+}
+
+/// CVSS v2.0 Environmental Security Requirement (`CR`, `IR`, `AR`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V2SecurityRequirement {
+    /// Low (`L`, weight `0.5`).
+    Low
+    /// Medium (`M`, weight `1.0`).
+    Medium
+    /// High (`H`, weight `1.51`).
+    High
+    /// Not Defined (`ND`, weight `1.0`).
+    NotDefined
+}
+
+@inline(always)
+pub fn V2SecurityRequirement.score(v: V2SecurityRequirement) -> f64 {
+    match v {
+        .Low => 0.5,
+        .Medium => 1.0,
+        .High => 1.51,
+        .NotDefined => 1.0,
+    }
+}
+
+@inline(always)
+pub fn V2SecurityRequirement.as_str(v: V2SecurityRequirement) -> str {
+    match v {
+        .Low => "L",
+        .Medium => "M",
+        .High => "H",
+        .NotDefined => "ND",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v2.0 Vector Struct
+// ---------------------------------------------------------------------------
+
+/// Complete CVSS v2.0 vector (Base, Temporal, and Environmental metric groups).
+@derive(Copy, Eq, Hash, Show)
+pub struct VectorV2 {
+    /// Access Vector (`AV`).
+    pub av: Option<V2AccessVector>
+    /// Access Complexity (`AC`).
+    pub ac: Option<V2AccessComplexity>
+    /// Authentication (`Au`).
+    pub au: Option<V2Authentication>
+    /// Confidentiality Impact (`C`).
+    pub c: Option<V2Impact>
+    /// Integrity Impact (`I`).
+    pub i: Option<V2Impact>
+    /// Availability Impact (`A`).
+    pub a: Option<V2Impact>
+    /// Exploitability (`E`).
+    pub e: Option<V2Exploitability>
+    /// Remediation Level (`RL`).
+    pub rl: Option<V2RemediationLevel>
+    /// Report Confidence (`RC`).
+    pub rc: Option<V2ReportConfidence>
+    /// Collateral Damage Potential (`CDP`).
+    pub cdp: Option<V2CollateralDamagePotential>
+    /// Target Distribution (`TD`).
+    pub td: Option<V2TargetDistribution>
+    /// Confidentiality Requirement (`CR`).
+    pub cr: Option<V2SecurityRequirement>
+    /// Integrity Requirement (`IR`).
+    pub ir: Option<V2SecurityRequirement>
+    /// Availability Requirement (`AR`).
+    pub ar: Option<V2SecurityRequirement>
+}
+
+/// Construct an empty CVSS v2.0 vector (all metrics `.None`).
+pub fn VectorV2.default() -> VectorV2 {
+    VectorV2 {
+        av: .None,
+        ac: .None,
+        au: .None,
+        c: .None,
+        i: .None,
+        a: .None,
+        e: .None,
+        rl: .None,
+        rc: .None,
+        cdp: .None,
+        td: .None,
+        cr: .None,
+        ir: .None,
+        ar: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v2.0 Scoring Equations
+// ---------------------------------------------------------------------------
+
+/// Calculate CVSS v2.0 Base Exploitability sub-score.
+@inline(always)
+pub fn VectorV2.exploitability(v: VectorV2) -> Score {
+    let av_s: f64 = match v.av { .Some(m) => m.score(), .None => 0.0 }
+    let ac_s: f64 = match v.ac { .Some(m) => m.score(), .None => 0.0 }
+    let au_s: f64 = match v.au { .Some(m) => m.score(), .None => 0.0 }
+    Score.new(20.0 * av_s * ac_s * au_s)
+}
+
+/// Calculate CVSS v2.0 Base Impact sub-score.
+@inline(always)
+pub fn VectorV2.impact(v: VectorV2) -> Score {
+    let c_s: f64 = match v.c { .Some(m) => m.score(), .None => 0.0 }
+    let i_s: f64 = match v.i { .Some(m) => m.score(), .None => 0.0 }
+    let a_s: f64 = match v.a { .Some(m) => m.score(), .None => 0.0 }
+    Score.new(10.41 * (1.0 - ((1.0 - c_s) * (1.0 - i_s) * (1.0 - a_s))))
+}
+
+/// Calculate CVSS v2.0 Adjusted Impact sub-score (clamped to `10.0`).
+@inline(always)
+pub fn VectorV2.adjusted_impact(v: VectorV2) -> Score {
+    let c_s: f64 = match v.c { .Some(m) => m.score(), .None => 0.0 }
+    let i_s: f64 = match v.i { .Some(m) => m.score(), .None => 0.0 }
+    let a_s: f64 = match v.a { .Some(m) => m.score(), .None => 0.0 }
+    let cr_s: f64 = match v.cr { .Some(m) => m.score(), .None => 1.0 }
+    let ir_s: f64 = match v.ir { .Some(m) => m.score(), .None => 1.0 }
+    let ar_s: f64 = match v.ar { .Some(m) => m.score(), .None => 1.0 }
+    let raw: f64 = 10.41 * (1.0 - (1.0 - c_s * cr_s) * (1.0 - i_s * ir_s) * (1.0 - a_s * ar_s))
+    Score.new(if raw < 10.0 { raw } else { 10.0 })
+}
+
+@inline(always)
+priv fn v2_base_score_internal(v: VectorV2, imp: f64) -> f64 {
+    let exp: f64 = v.exploitability().raw
+    let f_imp: f64 = if imp == 0.0 { 0.0 } else { 1.176 }
+    let raw: f64 = ((0.6 * imp) + (0.4 * exp) - 1.5) * f_imp
+    roundup_v2(raw)
+}
+
+@inline(always)
+priv fn v2_temporal_score_internal(v: VectorV2, imp: f64) -> f64 {
+    let base: f64 = v2_base_score_internal(v, imp)
+    let e_s: f64 = match v.e { .Some(m) => m.score(), .None => 1.0 }
+    let rl_s: f64 = match v.rl { .Some(m) => m.score(), .None => 1.0 }
+    let rc_s: f64 = match v.rc { .Some(m) => m.score(), .None => 1.0 }
+    roundup_v2(base * e_s * rl_s * rc_s)
+}
+
+/// Calculate CVSS v2.0 Base Score (`0.0..=10.0`).
+@inline(always)
+pub fn VectorV2.score(v: VectorV2) -> Score {
+    let s: f64 = v2_base_score_internal(v, v.impact().raw)
+    Score.new(if s <= 0.0 { 0.0 } else { s })
+}
+
+/// Alias for [[VectorV2.score]].
+@inline(always)
+pub fn VectorV2.base_score(v: VectorV2) -> Score {
+    v.score()
+}
+
+/// Calculate CVSS v2.0 Temporal Score (`0.0..=10.0`).
+@inline(always)
+pub fn VectorV2.temporal_score(v: VectorV2) -> Score {
+    let s: f64 = v2_temporal_score_internal(v, v.impact().raw)
+    Score.new(if s <= 0.0 { 0.0 } else { s })
+}
+
+/// Calculate CVSS v2.0 Environmental Score (`0.0..=10.0`).
+/// Note: matches FIRST/RustSec semantics where intermediate adjusted temporal stays unclamped.
+@inline(always)
+pub fn VectorV2.environmental_score(v: VectorV2) -> Score {
+    let adj_temp: f64 = v2_temporal_score_internal(v, v.adjusted_impact().raw)
+    let cdp_s: f64 = match v.cdp { .Some(m) => m.score(), .None => 0.0 }
+    let td_s: f64 = match v.td { .Some(m) => m.score(), .None => 1.0 }
+    let raw: f64 = (adj_temp + (10.0 - adj_temp) * cdp_s) * td_s
+    let rounded: f64 = roundup_v2(raw)
+    Score.new(if rounded <= 0.0 { 0.0 } else { rounded })
+}
+
+/// Qualitative NIST [[Severity]] (`Low`, `Medium`, or `High`) for this CVSS v2.0 vector.
+@inline(always)
+pub fn VectorV2.severity(v: VectorV2) -> Severity {
+    v.score().severity_v2()
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v2.0 Zero-Alloc Parser
+// ---------------------------------------------------------------------------
+
+priv const V2_BIT_AV: u64 = 1u64 << 0u64
+priv const V2_BIT_AC: u64 = 1u64 << 1u64
+priv const V2_BIT_AU: u64 = 1u64 << 2u64
+priv const V2_BIT_C: u64 = 1u64 << 3u64
+priv const V2_BIT_I: u64 = 1u64 << 4u64
+priv const V2_BIT_A: u64 = 1u64 << 5u64
+priv const V2_BIT_E: u64 = 1u64 << 6u64
+priv const V2_BIT_RL: u64 = 1u64 << 7u64
+priv const V2_BIT_RC: u64 = 1u64 << 8u64
+priv const V2_BIT_CDP: u64 = 1u64 << 9u64
+priv const V2_BIT_TD: u64 = 1u64 << 10u64
+priv const V2_BIT_CR: u64 = 1u64 << 11u64
+priv const V2_BIT_IR: u64 = 1u64 << 12u64
+priv const V2_BIT_AR: u64 = 1u64 << 13u64
+priv const V2_MANDATORY_MASK: u64 = 0x3Fu64
+
+@inline(always)
+priv fn parse_v2_impact_val(data: [u8], vs: u64, ve: u64, code: u8) -> V2Impact fails { CvssError } {
+    if ve - vs == 1u64 {
+        match data[vs] {
+            0x4Eu8 => return .None,     // 'N'
+            0x50u8 => return .Partial,  // 'P'
+            0x43u8 => return .Complete, // 'C'
+            _ => (),
+        }
+    }
+    fail CvssError.new(.InvalidMetricV2, vs, code)
+}
+
+@inline(always)
+priv fn parse_v2_req_val(data: [u8], vs: u64, ve: u64, code: u8) -> V2SecurityRequirement fails { CvssError } {
+    let vlen: u64 = ve - vs
+    if vlen == 1u64 {
+        match data[vs] {
+            0x4Cu8 => return .Low,    // 'L'
+            0x4Du8 => return .Medium, // 'M'
+            0x48u8 => return .High,   // 'H'
+            _ => (),
+        }
+    } else if vlen == 2u64 && data[vs] == 0x4Eu8 && data[vs + 1u64] == 0x44u8 {
+        return .NotDefined // "ND"
+    }
+    fail CvssError.new(.InvalidMetricV2, vs, code)
+}
+
+/// Parse a CVSS v2.0 vector from `data[start..end]` with zero heap allocations.
+pub fn parse_v2_bytes_range(data: [u8], start: u64, end: u64) -> VectorV2 fails { CvssError } {
+    if start >= end {
+        fail CvssError.at_pos(.InvalidComponent, start)
+    }
+    let vec: VectorV2 = VectorV2.default()
+    let seen: u64 = 0u64
+    let pos: u64 = start
+
+    while true {
+        // Scan one component [comp_start..comp_end] up to next '/' or end
+        let comp_start: u64 = pos
+        let colon: u64 = end
+        let colon_count: u64 = 0u64
+        while pos < end && data[pos] != 0x2Fu8 {
+            if data[pos] == 0x3Au8 {
+                if colon_count == 0u64 {
+                    colon = pos
+                }
+                colon_count += 1u64
+            }
+            pos += 1u64
+        }
+        let comp_end: u64 = pos
+        if colon_count != 1u64 {
+            fail CvssError.at_pos(.InvalidComponent, comp_start)
+        }
+        let ks: u64 = comp_start
+        let ke: u64 = colon
+        let vs: u64 = colon + 1u64
+        let ve: u64 = comp_end
+        let klen: u64 = ke - ks
+        let vlen: u64 = ve - vs
+
+        if klen == 1u64 {
+            match data[ks] {
+                0x43u8 => {
+                    // 'C'
+                    let m: V2Impact = parse_v2_impact_val(data, vs, ve, 4u8)?
+                    if (seen & V2_BIT_C) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 4u8) }
+                    seen |= V2_BIT_C
+                    vec.c = .Some(m)
+                }
+                0x49u8 => {
+                    // 'I'
+                    let m: V2Impact = parse_v2_impact_val(data, vs, ve, 5u8)?
+                    if (seen & V2_BIT_I) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 5u8) }
+                    seen |= V2_BIT_I
+                    vec.i = .Some(m)
+                }
+                0x41u8 => {
+                    // 'A'
+                    let m: V2Impact = parse_v2_impact_val(data, vs, ve, 6u8)?
+                    if (seen & V2_BIT_A) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 6u8) }
+                    seen |= V2_BIT_A
+                    vec.a = .Some(m)
+                }
+                0x45u8 => {
+                    // 'E'
+                    let m: V2Exploitability = if vlen == 1u64 {
+                        match data[vs] {
+                            0x55u8 => .Unproven,
+                            0x46u8 => .Functional,
+                            0x48u8 => .High,
+                            _ => fail CvssError.new(.InvalidMetricV2, vs, 7u8),
+                        }
+                    } else if vlen == 2u64 && data[vs] == 0x4Eu8 && data[vs + 1u64] == 0x44u8 {
+                        .NotDefined
+                    } else if vlen == 3u64 && data[vs] == 0x50u8 && data[vs + 1u64] == 0x4Fu8 && data[vs + 2u64] == 0x43u8 {
+                        .ProofOfConcept
+                    } else {
+                        fail CvssError.new(.InvalidMetricV2, vs, 7u8)
+                    }
+                    if (seen & V2_BIT_E) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 7u8) }
+                    seen |= V2_BIT_E
+                    vec.e = .Some(m)
+                }
+                _ => fail CvssError.at_pos(.UnknownMetric, ks),
+            }
+        } else if klen == 2u64 {
+            let k0: u8 = data[ks]
+            let k1: u8 = data[ks + 1u64]
+            if k0 == 0x41u8 && k1 == 0x56u8 {
+                // "AV"
+                let m: V2AccessVector = if vlen == 1u64 {
+                    match data[vs] {
+                        0x4Cu8 => .Local,
+                        0x41u8 => .AdjacentNetwork,
+                        0x4Eu8 => .Network,
+                        _ => fail CvssError.new(.InvalidMetricV2, vs, 1u8),
+                    }
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 1u8)
+                }
+                if (seen & V2_BIT_AV) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 1u8) }
+                seen |= V2_BIT_AV
+                vec.av = .Some(m)
+            } else if k0 == 0x41u8 && k1 == 0x43u8 {
+                // "AC"
+                let m: V2AccessComplexity = if vlen == 1u64 {
+                    match data[vs] {
+                        0x48u8 => .High,
+                        0x4Du8 => .Medium,
+                        0x4Cu8 => .Low,
+                        _ => fail CvssError.new(.InvalidMetricV2, vs, 2u8),
+                    }
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 2u8)
+                }
+                if (seen & V2_BIT_AC) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 2u8) }
+                seen |= V2_BIT_AC
+                vec.ac = .Some(m)
+            } else if k0 == 0x41u8 && k1 == 0x75u8 {
+                // "Au" (case-sensitive!)
+                let m: V2Authentication = if vlen == 1u64 {
+                    match data[vs] {
+                        0x4Du8 => .Multiple,
+                        0x53u8 => .Single,
+                        0x4Eu8 => .None,
+                        _ => fail CvssError.new(.InvalidMetricV2, vs, 3u8),
+                    }
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 3u8)
+                }
+                if (seen & V2_BIT_AU) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 3u8) }
+                seen |= V2_BIT_AU
+                vec.au = .Some(m)
+            } else if k0 == 0x52u8 && k1 == 0x4Cu8 {
+                // "RL"
+                let m: V2RemediationLevel = if vlen == 1u64 {
+                    match data[vs] {
+                        0x57u8 => .Workaround,
+                        0x55u8 => .Unavailable,
+                        _ => fail CvssError.new(.InvalidMetricV2, vs, 8u8),
+                    }
+                } else if vlen == 2u64 {
+                    let v0: u8 = data[vs]
+                    let v1: u8 = data[vs + 1u64]
+                    if v0 == 0x4Fu8 && v1 == 0x46u8 {
+                        .OfficialFix
+                    } else if v0 == 0x54u8 && v1 == 0x46u8 {
+                        .TemporaryFix
+                    } else if v0 == 0x4Eu8 && v1 == 0x44u8 {
+                        .NotDefined
+                    } else {
+                        fail CvssError.new(.InvalidMetricV2, vs, 8u8)
+                    }
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 8u8)
+                }
+                if (seen & V2_BIT_RL) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 8u8) }
+                seen |= V2_BIT_RL
+                vec.rl = .Some(m)
+            } else if k0 == 0x52u8 && k1 == 0x43u8 {
+                // "RC"
+                let m: V2ReportConfidence = if vlen == 1u64 && data[vs] == 0x43u8 {
+                    .Confirmed
+                } else if vlen == 2u64 {
+                    let v0: u8 = data[vs]
+                    let v1: u8 = data[vs + 1u64]
+                    if v0 == 0x55u8 && v1 == 0x43u8 {
+                        .Unconfirmed
+                    } else if v0 == 0x55u8 && v1 == 0x52u8 {
+                        .Uncorroborated
+                    } else if v0 == 0x4Eu8 && v1 == 0x44u8 {
+                        .NotDefined
+                    } else {
+                        fail CvssError.new(.InvalidMetricV2, vs, 9u8)
+                    }
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 9u8)
+                }
+                if (seen & V2_BIT_RC) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 9u8) }
+                seen |= V2_BIT_RC
+                vec.rc = .Some(m)
+            } else if k0 == 0x54u8 && k1 == 0x44u8 {
+                // "TD"
+                let m: V2TargetDistribution = if vlen == 1u64 {
+                    match data[vs] {
+                        0x4Eu8 => .None,
+                        0x4Cu8 => .Low,
+                        0x4Du8 => .Medium,
+                        0x48u8 => .High,
+                        _ => fail CvssError.new(.InvalidMetricV2, vs, 11u8),
+                    }
+                } else if vlen == 2u64 && data[vs] == 0x4Eu8 && data[vs + 1u64] == 0x44u8 {
+                    .NotDefined
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 11u8)
+                }
+                if (seen & V2_BIT_TD) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 11u8) }
+                seen |= V2_BIT_TD
+                vec.td = .Some(m)
+            } else if k0 == 0x43u8 && k1 == 0x52u8 {
+                // "CR"
+                let m: V2SecurityRequirement = parse_v2_req_val(data, vs, ve, 12u8)?
+                if (seen & V2_BIT_CR) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 12u8) }
+                seen |= V2_BIT_CR
+                vec.cr = .Some(m)
+            } else if k0 == 0x49u8 && k1 == 0x52u8 {
+                // "IR"
+                let m: V2SecurityRequirement = parse_v2_req_val(data, vs, ve, 13u8)?
+                if (seen & V2_BIT_IR) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 13u8) }
+                seen |= V2_BIT_IR
+                vec.ir = .Some(m)
+            } else if k0 == 0x41u8 && k1 == 0x52u8 {
+                // "AR"
+                let m: V2SecurityRequirement = parse_v2_req_val(data, vs, ve, 14u8)?
+                if (seen & V2_BIT_AR) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 14u8) }
+                seen |= V2_BIT_AR
+                vec.ar = .Some(m)
+            } else {
+                fail CvssError.at_pos(.UnknownMetric, ks)
+            }
+        } else if klen == 3u64 && data[ks] == 0x43u8 && data[ks + 1u64] == 0x44u8 && data[ks + 2u64] == 0x50u8 {
+            // "CDP"
+            let m: V2CollateralDamagePotential = if vlen == 1u64 {
+                match data[vs] {
+                    0x4Eu8 => .None,
+                    0x4Cu8 => .Low,
+                    0x48u8 => .High,
+                    _ => fail CvssError.new(.InvalidMetricV2, vs, 10u8),
+                }
+            } else if vlen == 2u64 {
+                let v0: u8 = data[vs]
+                let v1: u8 = data[vs + 1u64]
+                if v0 == 0x4Cu8 && v1 == 0x4Du8 {
+                    .LowMedium
+                } else if v0 == 0x4Du8 && v1 == 0x48u8 {
+                    .MediumHigh
+                } else if v0 == 0x4Eu8 && v1 == 0x44u8 {
+                    .NotDefined
+                } else {
+                    fail CvssError.new(.InvalidMetricV2, vs, 10u8)
+                }
+            } else {
+                fail CvssError.new(.InvalidMetricV2, vs, 10u8)
+            }
+            if (seen & V2_BIT_CDP) != 0u64 { fail CvssError.new(.DuplicateMetricV2, ks, 10u8) }
+            seen |= V2_BIT_CDP
+            vec.cdp = .Some(m)
+        } else {
+            fail CvssError.at_pos(.UnknownMetric, ks)
+        }
+
+        if pos == end {
+            break
+        }
+        // Skip '/' — if it was trailing, next iteration fails on empty component
+        pos += 1u64
+        if pos == end {
+            fail CvssError.at_pos(.InvalidComponent, pos)
+        }
+    }
+
+    if (seen & V2_MANDATORY_MASK) != V2_MANDATORY_MASK {
+        let missing: u8 = if (seen & V2_BIT_AV) == 0u64 {
+            1u8
+        } else if (seen & V2_BIT_AC) == 0u64 {
+            2u8
+        } else if (seen & V2_BIT_AU) == 0u64 {
+            3u8
+        } else if (seen & V2_BIT_C) == 0u64 {
+            4u8
+        } else if (seen & V2_BIT_I) == 0u64 {
+            5u8
+        } else {
+            6u8
+        }
+        fail CvssError.new(.MissingMandatoryMetricV2, end, missing)
+    }
+
+    vec
+}
+
+/// Parse a CVSS v2.0 vector from a byte slice with zero heap allocations.
+@inline(always)
+pub fn parse_v2_bytes(input: [u8]) -> VectorV2 fails { CvssError } {
+    parse_v2_bytes_range(input, 0u64, input.len())?
+}
+
+/// Parse a CVSS v2.0 vector from a string (zero heap allocations).
+@inline(always)
+pub fn parse_v2(s: str) -> VectorV2 fails { CvssError } {
+    parse_v2_bytes_range(s, 0u64, s.len())?
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v2.0 Zero-Alloc Canonical Serializer
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn put_v2_sep(mut out: [u8], pos: u64) -> u64 fails { CvssError } {
+    if pos > 0u64 {
+        put_byte(mut out, pos, 0x2Fu8)?
+    } else {
+        pos
+    }
+}
+
+@inline(always)
+priv fn put_v2_k1_v1(mut out: [u8], pos0: u64, k0: u8, v0: u8) -> u64 fails { CvssError } {
+    let pos: u64 = put_v2_sep(mut out, pos0)?
+    if pos + 3u64 > out.len() {
+        fail CvssError.buffer_too_small(pos)
+    }
+    out[pos] = k0
+    out[pos + 1u64] = 0x3Au8
+    out[pos + 2u64] = v0
+    pos + 3u64
+}
+
+@inline(always)
+priv fn put_v2_k2_v1(mut out: [u8], pos0: u64, k0: u8, k1: u8, v0: u8) -> u64 fails { CvssError } {
+    let pos: u64 = put_v2_sep(mut out, pos0)?
+    if pos + 4u64 > out.len() {
+        fail CvssError.buffer_too_small(pos)
+    }
+    out[pos] = k0
+    out[pos + 1u64] = k1
+    out[pos + 2u64] = 0x3Au8
+    out[pos + 3u64] = v0
+    pos + 4u64
+}
+
+@inline(always)
+priv fn put_v2_kv_str(mut out: [u8], pos0: u64, k: str, val: str) -> u64 fails { CvssError } {
+    let pos: u64 = put_v2_sep(mut out, pos0)?
+    pos = put_bytes(mut out, pos, k)?
+    pos = put_byte(mut out, pos, 0x3Au8)?
+    put_bytes(mut out, pos, val)?
+}
+
+/// Format a CVSS v2.0 vector in canonical FIRST / RustSec order into `out` (zero heap allocations).
+pub fn format_v2_into(v: VectorV2, mut out: [u8]) -> u64 fails { CvssError } {
+    let pos: u64 = 0u64
+    if v.av is .Some(m) { pos = put_v2_k2_v1(mut out, pos, 0x41u8, 0x56u8, v2_av_byte(m))? }
+    if v.ac is .Some(m) { pos = put_v2_k2_v1(mut out, pos, 0x41u8, 0x43u8, v2_ac_byte(m))? }
+    if v.au is .Some(m) { pos = put_v2_k2_v1(mut out, pos, 0x41u8, 0x75u8, v2_au_byte(m))? }
+    if v.c is .Some(m) { pos = put_v2_k1_v1(mut out, pos, 0x43u8, v2_impact_byte(m))? }
+    if v.i is .Some(m) { pos = put_v2_k1_v1(mut out, pos, 0x49u8, v2_impact_byte(m))? }
+    if v.a is .Some(m) { pos = put_v2_k1_v1(mut out, pos, 0x41u8, v2_impact_byte(m))? }
+    if v.e is .Some(m) { pos = put_v2_kv_str(mut out, pos, "E", m.as_str())? }
+    if v.rl is .Some(m) { pos = put_v2_kv_str(mut out, pos, "RL", m.as_str())? }
+    if v.rc is .Some(m) { pos = put_v2_kv_str(mut out, pos, "RC", m.as_str())? }
+    if v.cdp is .Some(m) { pos = put_v2_kv_str(mut out, pos, "CDP", m.as_str())? }
+    if v.td is .Some(m) { pos = put_v2_kv_str(mut out, pos, "TD", m.as_str())? }
+    if v.cr is .Some(m) { pos = put_v2_kv_str(mut out, pos, "CR", m.as_str())? }
+    if v.ir is .Some(m) { pos = put_v2_kv_str(mut out, pos, "IR", m.as_str())? }
+    if v.ar is .Some(m) { pos = put_v2_kv_str(mut out, pos, "AR", m.as_str())? }
+    pos
+}
+
+/// Format a CVSS v2.0 vector as an owned canonical string.
+pub fn VectorV2.to_string(v: VectorV2) -> str {
+    let buf: [u8; 96] = [0u8; 96]
+    let n: u64 = format_v2_into(v, mut buf) catch {
+        CvssError { .. } => 0u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    out.into_str_lossy()
+}

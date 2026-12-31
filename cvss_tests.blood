@@ -1,0 +1,717 @@
+/// Comprehensive CVSS v2.0, v3.0, v3.1, and v4.0 unit, specification, and
+/// upstream parity test suite (porting all tests from `RustSec/cvss` `3.0.0`).
+namespace cvss_score
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.0001
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unified `CvssVector` Dispatch & Version Tests (`src/lib.rs`)
+// ---------------------------------------------------------------------------
+
+test "unified_parse_v30_v31_and_v40" {
+    let v30: CvssVector = parse("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")?
+    assert v30.version() == .V30
+    assert v30.score_f64() == 0.0
+    assert v30.severity() == .None
+    assert v30.severity_str() == "none"
+    assert v30.to_string() == "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"
+
+    let v31: CvssVector = parse("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")?
+    assert v31.version() == .V31
+    assert v31.score_f64() == 0.0
+    assert v31.severity() == .None
+
+    let v40: CvssVector = parse(
+        "CVSS:4.0/AV:P/AC:H/AT:P/PR:L/UI:P/VC:H/VI:H/VA:H/SC:L/SI:L/SA:L/E:A/S:P/AU:Y/R:A/V:D/RE:L/U:Red"
+    )?
+    assert v40.version() == .V40
+    assert v40.to_string() == "CVSS:4.0/AV:P/AC:H/AT:P/PR:L/UI:P/VC:H/VI:H/VA:H/SC:L/SI:L/SA:L/E:A/S:P/AU:Y/R:A/V:D/RE:L/U:Red"
+}
+
+test "unified_parse_v20_dispatch" {
+    let v20: CvssVector = parse("AV:N/AC:L/Au:N/C:C/I:C/A:C")?
+    assert v20.version() == .V20
+    assert v20.score_f64() == 10.0
+    assert v20.score_tenths() == 100u16
+    assert v20.severity() == .High
+    assert v20.severity_str() == "high"
+    assert v20.to_string() == "AV:N/AC:L/Au:N/C:C/I:C/A:C"
+}
+
+test "unified_parse_invalid_prefix_version_component" {
+    let e1: Result<CvssVector, CvssError> = try parse("CVSS:5.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")
+    assert e1 is .Err(err1) && err1.kind == .UnsupportedVersion
+
+    let e2: Result<CvssVector, CvssError> = try parse("CSS:4.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")
+    assert e2 is .Err(err2) && err2.kind == .InvalidPrefix
+
+    let e3: Result<CvssVector, CvssError> = try parse("garbage/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")
+    assert e3 is .Err(err3) && err3.kind == .InvalidComponent
+
+    let e4: Result<CvssVector, CvssError> = try parse("CVSS:3.1")
+    assert e4 is .Err(err4) && err4.kind == .InvalidComponent
+
+    let e5: Result<CvssVector, CvssError> = try parse("CVSS:2.0/AV:N/AC:L/Au:N/C:C/I:C/A:C")
+    assert e5 is .Err(err5) && err5.kind == .UnsupportedVersion
+
+    let e6: Result<CvssVector, CvssError> = try parse("cvss:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+    assert e6 is .Err(err6) && err6.kind == .InvalidPrefix
+
+    let e7: Result<CvssVector, CvssError> = try parse("")
+    assert e7 is .Err(err7) && err7.kind == .InvalidComponent
+}
+
+// ---------------------------------------------------------------------------
+// 2. Severity & Score Core Tests (`src/severity.rs`, `src/v3/score.rs`)
+// ---------------------------------------------------------------------------
+
+test "severity_boundaries_v3_and_v4" {
+    assert Score.new(0.0).severity() == .None
+    assert Score.new(0.09).severity() == .None
+    assert Score.new(0.1).severity() == .Low
+    assert Score.new(3.9).severity() == .Low
+    assert Score.new(4.0).severity() == .Medium
+    assert Score.new(6.9).severity() == .Medium
+    assert Score.new(7.0).severity() == .High
+    assert Score.new(8.9).severity() == .High
+    assert Score.new(9.0).severity() == .Critical
+    assert Score.new(10.0).severity() == .Critical
+}
+
+test "severity_boundaries_v2_nist" {
+    assert Score.new(0.0).severity_v2() == .Low
+    assert Score.new(3.9).severity_v2() == .Low
+    assert Score.new(4.0).severity_v2() == .Medium
+    assert Score.new(6.9).severity_v2() == .Medium
+    assert Score.new(7.0).severity_v2() == .High
+    assert Score.new(10.0).severity_v2() == .High
+}
+
+test "severity_parse_and_ordering" {
+    assert Severity.parse("none")? == .None
+    assert Severity.parse("NONE")? == .None
+    assert Severity.parse("Low")? == .Low
+    assert Severity.parse("MeDiUm")? == .Medium
+    assert Severity.parse("HIGH")? == .High
+    assert Severity.parse("critical")? == .Critical
+    assert (try Severity.parse("severe")).is_err()
+    assert (try Severity.parse("")).is_err()
+
+    assert Severity.None.as_str() == "none"
+    assert Severity.Low.as_str() == "low"
+    assert Severity.Medium.as_str() == "medium"
+    assert Severity.High.as_str() == "high"
+    assert Severity.Critical.as_str() == "critical"
+
+    assert Severity.None.code() == 0u8
+    assert Severity.Critical.code() == 4u8
+    assert Severity.None < Severity.Low
+    assert Severity.Low < Severity.Medium
+    assert Severity.Medium < Severity.High
+    assert Severity.High < Severity.Critical
+}
+
+test "score_roundup_v31_vs_v30_edges" {
+    assert Score.new(4.0).roundup().value() == 4.0
+    assert Score.new(4.01).roundup().value() == 4.1
+    assert Score.new(0.0).roundup().value() == 0.0
+    assert Score.new(10.0).roundup().value() == 10.0
+    // CVSS v3.1 Appendix A truncates `(x * 100_000.0) as u64`:
+    // 4.000001 * 100_000.0 = 400000.1 -> 400000 -> 4.0 (v3.0 ceil -> 4.1).
+    // 4.00001 * 100_000.0 = 400000.99999999994 (IEEE-754) -> trunc 400000 -> 4.0 (v3.0 -> 4.1).
+    // 4.00002 * 100_000.0 = 400002.0 -> 4.1 in both v3.0 and v3.1.
+    assert Score.new(4.000001).roundup_for_version(1u8).value() == 4.0
+    assert Score.new(4.000001).roundup_for_version(0u8).value() == 4.1
+    assert Score.new(4.00001).roundup_for_version(1u8).value() == 4.0
+    assert Score.new(4.00001).roundup_for_version(0u8).value() == 4.1
+    assert Score.new(4.00002).roundup_for_version(1u8).value() == 4.1
+    assert Score.new(4.02).roundup_for_version(1u8).value() == 4.1
+    assert Score.new(-0.5).roundup().value() == 0.0
+}
+
+test "score_tenths_formatting_and_ordering" {
+    assert Score.from_tenths(0u16).to_string() == "0.0"
+    assert Score.from_tenths(75u16).to_string() == "7.5"
+    assert Score.from_tenths(98u16).to_string() == "9.8"
+    assert Score.from_tenths(100u16).to_string() == "10.0"
+    assert Score.new(9.8).tenths() == 98u16
+    assert Score.new(0.0).tenths() == 0u16
+    assert Score.new(10.0).tenths() == 100u16
+    assert Score.new(4.2).cmp(Score.new(7.5)) == .Less
+    assert Score.new(7.5).cmp(Score.new(7.5)) == .Equal
+    assert Score.new(9.8).cmp(Score.new(7.5)) == .Greater
+    assert Score.new(5.5).eq(Score.new(5.5))
+}
+
+test "version_and_error_descriptions" {
+    assert CvssVersion.V20.as_str() == "2.0" && CvssVersion.V20.code() == 20u8
+    assert CvssVersion.V30.as_str() == "3.0" && CvssVersion.V30.code() == 30u8
+    assert CvssVersion.V31.as_str() == "3.1" && CvssVersion.V31.code() == 31u8
+    assert CvssVersion.V40.as_str() == "4.0" && CvssVersion.V40.code() == 40u8
+    assert CvssError.at_pos(.InvalidPrefix, 0u64).to_str().contains("prefix")
+    assert CvssError.buffer_too_small(4u64).to_str().contains("buffer too small")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Official FIRST CVSS v3.0 / v3.1 Base CVE Vectors (`tests/base.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn assert_v3_cve(vec_str: str, expected_score: f64, expected_sev: Severity) fails { CvssError } {
+    let v: VectorV3 = parse_v3(vec_str)?
+    assert v.to_string() == vec_str
+    assert v.score().value() == expected_score
+    assert v.severity() == expected_sev
+    assert v.is_complete_base()
+
+    let b: BaseV3 = parse_v3_base(vec_str)?
+    assert b.to_string() == vec_str
+    assert b.score().value() == expected_score
+    assert b.severity() == expected_sev
+    assert b.to_vector() == v
+
+    let u: CvssVector = parse(vec_str)?
+    assert u.to_string() == vec_str
+    assert u.score_f64() == expected_score
+    assert u.severity() == expected_sev
+}
+
+test "v3_cve_2013_1937_and_v30_prefix" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1, .Medium)?
+    assert_v3_cve("CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1, .Medium)?
+}
+
+test "v3_bad_prefix_rejected" {
+    let r: Result<VectorV3, CvssError> = try parse_v3("AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N")
+    assert r is .Err(e) && e.kind == .InvalidPrefix
+}
+
+test "v3_cve_2013_0375_and_2014_3566" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N", 6.4, .Medium)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N", 3.1, .Low)?
+}
+
+test "v3_cve_2012_1516_and_2009_0783" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H", 9.9, .Critical)?
+    assert_v3_cve("CVSS:3.1/AV:L/AC:L/PR:H/UI:N/S:U/C:L/I:L/A:L", 4.2, .Medium)?
+}
+
+test "v3_cve_2012_0384_and_2015_1098" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H", 8.8, .High)?
+    assert_v3_cve("CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H", 7.8, .High)?
+}
+
+test "v3_cve_2014_0160_heartbleed_and_2014_6271_shellshock" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N", 7.5, .High)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, .Critical)?
+}
+
+test "v3_cve_2008_1447_and_2014_2005" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:C/C:N/I:H/A:N", 6.8, .Medium)?
+    assert_v3_cve("CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 6.8, .Medium)?
+}
+
+test "v3_cve_2010_0467_and_2012_1342" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:L/I:N/A:N", 5.8, .Medium)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:N/I:L/A:N", 5.8, .Medium)?
+}
+
+test "v3_cve_2013_6014_and_2014_9253" {
+    assert_v3_cve("CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:H", 9.3, .Critical)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:C/C:L/I:L/A:N", 5.4, .Medium)?
+}
+
+test "v3_cve_2009_0658_and_2011_1265" {
+    assert_v3_cve("CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H", 7.8, .High)?
+    assert_v3_cve("CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 8.8, .High)?
+}
+
+test "v3_cve_2014_2019_and_2015_0970" {
+    assert_v3_cve("CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N", 4.6, .Medium)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H", 8.8, .High)?
+}
+
+test "v3_cve_2014_0224_and_2012_5376" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:N", 7.4, .High)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:H", 9.6, .Critical)?
+}
+
+test "v3_zero_impact_and_minimum_low_scope_changed_vs_unchanged" {
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:N/I:N/A:N", 0.0, .None)?
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 0.0, .None)?
+    assert_v3_cve("CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:L", 1.6, .Low)?
+    assert_v3_cve("CVSS:3.1/AV:P/AC:H/PR:H/UI:R/S:C/C:N/I:N/A:L", 1.8, .Low)?
+    // Max possible 10.0 Critical vector (Scope Changed)
+    assert_v3_cve("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0, .Critical)?
+}
+
+// ---------------------------------------------------------------------------
+// 4. CVSS v3.0 / v3.1 Temporal, Environmental, Partial & Error Tests
+// ---------------------------------------------------------------------------
+
+test "v3_full_temporal_and_environmental_vector" {
+    let s: str = "CVSS:3.1/AV:A/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N/E:P/RL:T/RC:R/CR:X/IR:X/AR:H/MAV:X/MAC:H/MPR:X/MUI:R/MS:C/MC:L/MI:X/MA:N"
+    let v: VectorV3 = parse_v3(s)?
+    assert v.to_string() == s
+    assert v.base_score().value() == 3.7
+    assert v.temporal_score().value() == 3.3
+    assert v.environmental_score().value() == 3.5
+}
+
+test "v30_vs_v31_environmental_exponent_difference" {
+    let v30: VectorV3 = parse_v3("CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:H")?
+    let v31: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:H")?
+
+    assert v30.base_score().value() == 9.6
+    assert v31.base_score().value() == 9.6
+    assert v30.temporal_score().value() == 9.6
+    assert v31.temporal_score().value() == 9.6
+    // CVSS v3.0 uses ^15 -> 9.6; CVSS v3.1 uses (miss*0.9731 - 0.02)^13 -> 9.7
+    assert v30.environmental_score().value() == 9.6
+    assert v31.environmental_score().value() == 9.7
+}
+
+test "v3_environmental_zero_modified_impact_returns_zero" {
+    let v: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/MC:N/MI:N/MA:N")?
+    assert v.base_score().value() == 10.0
+    assert v.environmental_score().value() == 0.0
+}
+
+test "v3_case_insensitive_and_out_of_order_canonicalization" {
+    let v: VectorV3 = parse_v3("CVSS:3.1/a:h/i:h/c:h/s:u/ui:n/pr:n/ac:l/av:n/rc:c/rl:o/e:f")?
+    assert v.to_string() == "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/E:F/RL:O/RC:C"
+    assert v.base_score().value() == 9.8
+    assert v.temporal_score().value() == 9.1
+}
+
+test "v3_partial_vector_vs_strict_base_parser" {
+    // Parity with `cvss::v3::Vector::from_str`: partial v3 vector parses into VectorV3
+    let partial: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L")?
+    assert !partial.is_complete_base()
+    assert partial.to_base().is_none()
+    assert partial.av == .Some(.Network)
+    assert partial.ac == .Some(.Low)
+    assert partial.c.is_none()
+    assert partial.to_string() == "CVSS:3.1/AV:N/AC:L"
+    assert partial.base_score().value() == 0.0
+
+    // Empty metrics list after prefix also parses in VectorV3 (matches `v3::Vector::from_str`)
+    let bare: VectorV3 = parse_v3("CVSS:3.1")?
+    assert bare.to_string() == "CVSS:3.1"
+
+    // Strict `parse_v3_base` requires all 8 base metrics
+    let err: Result<BaseV3, CvssError> = try parse_v3_base("CVSS:3.1/AV:N/AC:L")
+    assert err is .Err(e) && e.kind == .MissingMandatoryMetricV3
+}
+
+test "v3_error_cases_duplicates_invalid_values_unknown_metrics" {
+    let e_dup: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N/AV:L")
+    assert e_dup is .Err(ed) && ed.kind == .DuplicateMetricV3
+
+    // Duplicate with invalid value fails with InvalidMetricV3 first (matching `get_value`)
+    let e_dup_bad: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/AV:N/AV:Z")
+    assert e_dup_bad is .Err(edb) && edb.kind == .InvalidMetricV3
+
+    let e_unk: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/ZZ:H")
+    assert e_unk is .Err(eu) && eu.kind == .UnknownMetric
+
+    let e_val: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/AV:Z")
+    assert e_val is .Err(ev) && ev.kind == .InvalidMetricV3
+
+    let e_mod: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/MAV:Z")
+    assert e_mod is .Err(em) && em.kind == .InvalidMetricV3
+
+    let e_trail: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/AV:N/")
+    assert e_trail is .Err(et) && et.kind == .InvalidComponent
+
+    let e_extra_colon: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.1/AV:N:X")
+    assert e_extra_colon is .Err(ec) && ec.kind == .InvalidComponent
+
+    let e_ver: Result<VectorV3, CvssError> = try parse_v3("CVSS:3.2/AV:N")
+    assert e_ver is .Err(ev2) && ev2.kind == .UnsupportedVersion
+}
+
+test "v3_subscores_exploitability_and_impact" {
+    let v: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")?
+    // 8.22 * 0.85 * 0.77 * 0.85 * 0.85 = 3.887058...
+    assert approx_eq(v.exploitability().value(), 3.887058)
+    // 1 - (1 - 0.56)^3 = 1 - 0.44^3 = 0.914816
+    assert approx_eq(v.impact().value(), 0.914816)
+
+    // PR scoped score difference
+    assert V3PrivilegesRequired.High.scoped_score(false) == 0.27
+    assert V3PrivilegesRequired.High.scoped_score(true) == 0.50
+    assert V3PrivilegesRequired.Low.scoped_score(false) == 0.62
+    assert V3PrivilegesRequired.Low.scoped_score(true) == 0.68
+    assert V3PrivilegesRequired.None.scoped_score(false) == 0.85
+    assert V3PrivilegesRequired.None.scoped_score(true) == 0.85
+}
+
+// ---------------------------------------------------------------------------
+// 5. Official FIRST CVSS v2.0 Tests (`src/v2/score.rs`, `src/v2/vector.rs`)
+// ---------------------------------------------------------------------------
+
+test "v2_roundup_epsilon_magnitude" {
+    assert Score.new(9.0 * 0.95).roundup_v2().value() == 8.6
+    assert Score.new(8.549_995).roundup_v2().value() == 8.5
+}
+
+test "v2_temporal_tie_rounds_half_up" {
+    let v: VectorV2 = parse_v2("AV:N/AC:L/Au:S/C:C/I:C/A:C/E:F/RL:U/RC:C")?
+    assert approx_eq(v.score().value(), 9.0)
+    assert approx_eq(v.temporal_score().value(), 8.6)
+}
+
+test "v2_published_scores_clamp_at_zero_but_intermediates_do_not" {
+    let v1: VectorV2 = parse_v2("AV:L/AC:H/Au:M/C:N/I:N/A:P/E:H/RL:ND/TD:H/CR:L/IR:H/AR:L")?
+    assert approx_eq(v1.environmental_score().value(), 0.0)
+
+    let v2: VectorV2 = parse_v2("AV:L/AC:H/Au:M/C:N/I:P/A:N/E:F/RL:TF/RC:UR/CDP:MH/TD:ND/CR:H/IR:L/AR:L")?
+    assert approx_eq(v2.environmental_score().value(), 3.9)
+}
+
+test "v2_environmental_tie_rounds_half_up" {
+    let v: VectorV2 = parse_v2("AV:N/AC:M/Au:N/C:C/I:C/A:P/RL:TF/RC:UC/CDP:MH/TD:M/IR:L/AR:H")?
+    assert approx_eq(v.environmental_score().value(), 6.2)
+}
+
+test "v2_spec_cve_2002_0392" {
+    let s: str = "AV:N/AC:L/Au:N/C:N/I:N/A:C/E:F/RL:OF/RC:C/CDP:H/TD:H/CR:M/IR:M/AR:H"
+    let v: VectorV2 = parse_v2(s)?
+    assert v.to_string() == s
+    assert approx_eq(v.score().value(), 7.8)
+    assert approx_eq(v.impact().roundup_v2().value(), 6.9)
+    assert approx_eq(v.exploitability().roundup_v2().value(), 10.0)
+    assert approx_eq(v.temporal_score().value(), 6.4)
+    assert approx_eq(v.adjusted_impact().roundup_v2().value(), 10.0)
+    assert approx_eq(v.environmental_score().value(), 9.2)
+}
+
+test "v2_spec_cve_2003_0818" {
+    let s: str = "AV:N/AC:L/Au:N/C:C/I:C/A:C/E:F/RL:OF/RC:C/CDP:H/TD:H/CR:M/IR:M/AR:L"
+    let v: VectorV2 = parse_v2(s)?
+    assert v.to_string() == s
+    assert approx_eq(v.score().value(), 10.0)
+    assert approx_eq(v.impact().roundup_v2().value(), 10.0)
+    assert approx_eq(v.exploitability().roundup_v2().value(), 10.0)
+    assert approx_eq(v.temporal_score().value(), 8.3)
+    assert approx_eq(v.adjusted_impact().roundup_v2().value(), 9.6)
+    assert approx_eq(v.environmental_score().value(), 9.0)
+}
+
+test "v2_spec_cve_2003_0062" {
+    let s: str = "AV:L/AC:H/Au:N/C:C/I:C/A:C/E:POC/RL:OF/RC:C/CDP:H/TD:H/CR:M/IR:M/AR:M"
+    let v: VectorV2 = parse_v2(s)?
+    assert v.to_string() == s
+    assert approx_eq(v.score().value(), 6.2)
+    assert approx_eq(v.impact().roundup_v2().value(), 10.0)
+    assert approx_eq(v.exploitability().roundup_v2().value(), 1.9)
+    assert approx_eq(v.temporal_score().value(), 4.9)
+    assert approx_eq(v.environmental_score().value(), 7.5)
+}
+
+test "v2_case_sensitivity_mandatory_and_duplicate_errors" {
+    // "AU:N" is invalid in v2 (must be "Au:N")
+    let e_case: Result<VectorV2, CvssError> = try parse_v2("AV:N/AC:L/AU:N/C:C/I:C/A:C")
+    assert e_case is .Err(ec) && ec.kind == .UnknownMetric
+
+    // Lowercase value rejected in v2
+    let e_val: Result<VectorV2, CvssError> = try parse_v2("AV:n/AC:L/Au:N/C:C/I:C/A:C")
+    assert e_val is .Err(ev) && ev.kind == .InvalidMetricV2
+
+    // Missing mandatory metric
+    let e_miss: Result<VectorV2, CvssError> = try parse_v2("AV:N/AC:L/Au:N/C:C/I:C")
+    assert e_miss is .Err(em) && em.kind == .MissingMandatoryMetricV2
+
+    // Duplicate metric
+    let e_dup: Result<VectorV2, CvssError> = try parse_v2("AV:N/AC:L/Au:N/C:C/I:C/A:C/AV:L")
+    assert e_dup is .Err(ed) && ed.kind == .DuplicateMetricV2
+
+    // Zero impact -> 0.0 score, Low severity
+    let v_zero: VectorV2 = parse_v2("AV:N/AC:L/Au:N/C:N/I:N/A:N")?
+    assert v_zero.score().value() == 0.0
+    assert v_zero.severity() == .Low
+}
+
+// ---------------------------------------------------------------------------
+// 6. Official FIRST CVSS v4.0 Tests (`src/v4/*`, `tests/uncovered-v4.rs`)
+// ---------------------------------------------------------------------------
+
+test "v4_score_rounding_and_nomenclature_display" {
+    assert V4Score.new(5.5, .CvssB).value() == 5.5
+    assert round_v4(8.6 - 7.15) == 1.5
+    assert round_v4(5.12345) == 5.1
+    assert round_v4(8.549_995) == 8.5
+    assert round_v4(-0.5) == 0.0
+    assert round_v4(10.7) == 10.0
+
+    assert V4Score.new(5.0, .CvssB).severity() == .Medium
+    assert V4Score.new(4.5, .CvssB).to_string() == "4.5 (CVSS-B)"
+    assert V4Score.new(9.3, .CvssBT).to_string() == "9.3 (CVSS-BT)"
+    assert V4Score.new(6.8, .CvssBE).to_string() == "6.8 (CVSS-BE)"
+    assert V4Score.new(10.0, .CvssBTE).to_string() == "10.0 (CVSS-BTE)"
+
+    assert V4Nomenclature.parse("CVSS-B")? == .CvssB
+    assert V4Nomenclature.parse("CVSS-BE")? == .CvssBE
+    assert V4Nomenclature.parse("CVSS-BT")? == .CvssBT
+    assert V4Nomenclature.parse("CVSS-BTE")? == .CvssBTE
+    assert (try V4Nomenclature.parse("CVSS-X")).is_err()
+}
+
+test "v4_parse_base_full_and_errors" {
+    let base_s: str = "CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N"
+    let vb: VectorV4 = parse_v4(base_s)?
+    assert vb.to_string() == base_s
+    assert vb.nomenclature() == .CvssB
+
+    let full_s: str = "CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N/E:U/CR:L/IR:X/AR:L/MAV:A/MAC:H/MAT:N/MPR:N/MUI:P/MVC:X/MVI:N/MVA:H/MSC:N/MSI:L/MSA:S/S:N/AU:N/R:I/V:C/RE:H/U:Green"
+    let vf: VectorV4 = parse_v4(full_s)?
+    assert vf.to_string() == full_s
+    assert vf.nomenclature() == .CvssBTE
+
+    // Error cases from `src/v4/vector.rs`
+    let e_ver: Result<VectorV4, CvssError> = try parse_v4("CVSS:5.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N")
+    assert e_ver is .Err(ev) && ev.kind == .UnsupportedVersion
+
+    let e_pre: Result<VectorV4, CvssError> = try parse_v4("CSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N")
+    assert e_pre is .Err(ep) && ep.kind == .InvalidPrefix
+
+    let e_val: Result<VectorV4, CvssError> = try parse_v4("CVSS:4.0/AV:F/AC:L/AT:N/PR:N/UI:N/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N")
+    assert e_val is .Err(em) && em.kind == .InvalidMetricV4
+
+    let e_miss: Result<VectorV4, CvssError> = try parse_v4("CVSS:4.0/AV:N/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N")
+    assert e_miss is .Err(ems) && ems.kind == .MissingMandatoryMetricV4
+
+    let e_dup: Result<VectorV4, CvssError> = try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N/AV:A")
+    assert e_dup is .Err(ed) && ed.kind == .DuplicateMetricV4
+}
+
+test "v4_cve_2025_47273_regression" {
+    let s: str = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:H/VA:N/SC:N/SI:N/SA:N/E:P/CR:X/IR:X/AR:X/MAV:X/MAC:X/MAT:X/MPR:X/MUI:X/MVC:X/MVI:X/MVA:X/MSC:X/MSI:X/MSA:X/S:X/AU:X/R:X/V:X/RE:X/U:X"
+    let v: VectorV4 = parse_v4(s)?
+    assert v.to_string() == s
+    assert v.score().value() == 7.7
+    assert v.score().nomenclature == .CvssBTE
+    assert v.severity() == .High
+}
+
+test "v4_official_first_scoring_vectors" {
+    // Max severity 10.0 (MacroVector 000100 -> 10.0)
+    let v_max: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H")?
+    assert v_max.score().value() == 10.0
+    assert v_max.severity() == .Critical
+    assert v_max.macro_vector() == MacroVectorV4 { eq1: 0u8, eq2: 0u8, eq3: 0u8, eq4: 1u8, eq5: 0u8, eq6: 0u8 }
+
+    // Safety impact on subsequent system -> 10.0 (MacroVector 000000)
+    let v_safety: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H/MSI:S/MSA:S")?
+    assert v_safety.score().value() == 10.0
+    assert v_safety.nomenclature() == .CvssBE
+    assert v_safety.macro_vector() == MacroVectorV4 { eq1: 0u8, eq2: 0u8, eq3: 0u8, eq4: 0u8, eq5: 0u8, eq6: 0u8 }
+
+    // Zero impact shortcut -> 0.0
+    let v_zero: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N")?
+    assert v_zero.score().value() == 0.0
+    assert v_zero.severity() == .None
+
+    // Modified impacts override base to zero -> 0.0
+    let v_mzero: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H/MVC:N/MVI:N/MVA:N/MSC:N/MSI:N/MSA:N")?
+    assert v_mzero.score().value() == 0.0
+    assert v_mzero.severity() == .None
+
+    // CVSS v4.0 spec classic: AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N => 9.3 (Critical)
+    let v_93: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")?
+    assert v_93.score().value() == 9.3
+    assert v_93.severity() == .Critical
+
+    // Threat metric lowers score (CVSS-BT)
+    let v_bt: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:U")?
+    assert v_bt.nomenclature() == .CvssBT
+    assert v_bt.score().value() < 9.3
+    assert v_bt.score().value() > 0.0
+
+    // Minimum nonzero vector (AV:P/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:N/SC:N/SI:N/SA:L/E:U/CR:L/IR:L/AR:L) -> 0.1
+    let v_min: VectorV4 = parse_v4("CVSS:4.0/AV:P/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:N/SC:N/SI:N/SA:L/E:U/CR:L/IR:L/AR:L")?
+    assert v_min.score().value() == 0.1
+    assert v_min.severity() == .Low
+}
+
+test "v4_case_insensitive_provider_urgency_and_canonical_casing" {
+    let v1: VectorV4 = parse_v4("CVSS:4.0/av:n/ac:l/at:n/pr:n/ui:n/vc:h/vi:n/va:n/sc:n/si:n/sa:n/u:amber")?
+    assert v1.u == .Some(.Amber)
+    assert v1.to_string().ends_with("/U:Amber")
+
+    let v2: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N/U:CLEAR")?
+    assert v2.u == .Some(.Clear)
+    assert v2.to_string().ends_with("/U:Clear")
+
+    let v3: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N/U:red")?
+    assert v3.u == .Some(.Red)
+    assert v3.to_string().ends_with("/U:Red")
+}
+
+test "v4_all_270_macro_vectors_valid_in_lookup_table" {
+    // Ports `src/v4/scoring/max_composed.rs::all_combination_are_valid_scoring_vectors`
+    let valid_count: u64 = 0u64
+    let e1: u8 = 0u8
+    while e1 < 3u8 {
+        let e2: u8 = 0u8
+        while e2 < 2u8 {
+            let e3: u8 = 0u8
+            while e3 < 3u8 {
+                let e4: u8 = 0u8
+                while e4 < 3u8 {
+                    let e5: u8 = 0u8
+                    while e5 < 3u8 {
+                        let e6: u8 = 0u8
+                        while e6 < 2u8 {
+                            let val: f64 = v4_lookup(e1, e2, e3, e4, e5, e6)
+                            if e3 == 2u8 && e6 == 0u8 {
+                                assert val < 0.0
+                            } else {
+                                assert val >= 0.1 && val <= 10.0
+                                valid_count += 1u64
+                            }
+                            e6 += 1u8
+                        }
+                        e5 += 1u8
+                    }
+                    e4 += 1u8
+                }
+                e3 += 1u8
+            }
+            e2 += 1u8
+        }
+        e1 += 1u8
+    }
+    assert valid_count == 270u64
+}
+
+test "v4_macro_vector_format_into" {
+    let m: MacroVectorV4 = MacroVectorV4 { eq1: 1u8, eq2: 0u8, eq3: 2u8, eq4: 1u8, eq5: 2u8, eq6: 1u8 }
+    let buf: [u8; 8] = [0u8; 8]
+    let n: u64 = m.format_into(mut buf)?
+    assert n == 6u64
+    assert std.bytes.eq(buf[0u64..n], "102121")
+    let tiny: [u8; 4] = [0u8; 4]
+    assert (try m.format_into(mut tiny)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Metric Metadata & Buffer-Too-Small Safety Tests
+// ---------------------------------------------------------------------------
+
+test "metric_type_names_and_descriptions_v2_v3_v4" {
+    assert V2MetricType.Au.name() == "Au"
+    assert V2MetricType.CDP.description() == "Collateral Damage Potential"
+    assert V3MetricType.MAV.name() == "MAV"
+    assert V3MetricType.PR.description() == "Privileges Required"
+    assert V4MetricType.AT.name() == "AT"
+    assert V4MetricType.MSI.description() == "Modified Integrity Impact to the Subsequent System"
+    assert V4MetricType.U.description() == "Provider Urgency"
+}
+
+test "format_buffer_too_small_returns_error_never_traps" {
+    let v2: VectorV2 = parse_v2("AV:N/AC:L/Au:N/C:C/I:C/A:C")?
+    let v3: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")?
+    let b3: BaseV3 = parse_v3_base("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")?
+    let v4: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H")?
+
+    let small: [u8; 8] = [0u8; 8]
+    assert (try format_v2_into(v2, mut small)) is .Err(e2) && e2.kind == .BufferTooSmall
+    assert (try format_v3_into(v3, mut small)) is .Err(e3) && e3.kind == .BufferTooSmall
+    assert (try format_v3_base_into(b3, mut small)) is .Err(eb) && eb.kind == .BufferTooSmall
+    assert (try format_v4_into(v4, mut small)) is .Err(e4) && e4.kind == .BufferTooSmall
+    assert (try format_into(.V31(v3), mut small)) is .Err(eu) && eu.kind == .BufferTooSmall
+
+    let tiny: [u8; 2] = [0u8; 2]
+    assert (try Score.new(9.8).format_into(mut tiny)) is .Err(es) && es.kind == .BufferTooSmall
+    assert (try V4Score.new(9.8, .CvssB).format_into(mut tiny)) is .Err(es4) && es4.kind == .BufferTooSmall
+}
+
+// ---------------------------------------------------------------------------
+// 8. Extended Spec Worked Examples, EQ Branch Matrix & Range Parsing
+// ---------------------------------------------------------------------------
+
+test "v4_first_worked_examples_and_eq3eq6_all_branches" {
+    assert parse_v4("CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")?.score().value() == 7.3
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N")?.score().value() == 5.3
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N")?.score().value() == 5.1
+    assert parse_v4("CVSS:4.0/AV:A/AC:H/AT:P/PR:H/UI:A/VC:L/VI:L/VA:L/SC:H/SI:H/SA:H/E:P/CR:H/IR:M/AR:L/MAV:N/MAC:L/MAT:N/MPR:L/MUI:P/MVC:H/MVI:L/MVA:N/MSC:H/MSI:S/MSA:L")?.score().value() == 8.5
+
+    // All 5 EQ3+EQ6=(1,1) max-vector sub-branches
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:H/VA:L/SC:N/SI:N/SA:N/CR:H/IR:M/AR:H")?.score().value() == 8.0
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:H/VA:H/SC:N/SI:N/SA:N/CR:H/IR:M/AR:M")?.score().value() == 8.0
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:H/SC:N/SI:N/SA:N/CR:M/IR:H/AR:M")?.score().value() == 8.0
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:L/SC:N/SI:N/SA:N/CR:M/IR:H/AR:H")?.score().value() == 8.0
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N/CR:H/IR:H/AR:M")?.score().value() == 8.0
+
+    // EQ3+EQ6=(0,1) both branches & EQ3+EQ6=(1,0) both branches
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:L/SC:N/SI:N/SA:N/CR:M/IR:M/AR:H")?.score().value() == 9.0
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/CR:M/IR:M/AR:M")?.score().value() == 9.0
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:H/VA:H/SC:N/SI:N/SA:N")?.score().value() == 8.8
+    assert parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:H/SC:N/SI:N/SA:N")?.score().value() == 8.8
+}
+
+test "v4_supplemental_metrics_invariance_and_reordering" {
+    let base: VectorV4 = parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:N/SC:L/SI:N/SA:N")?
+    let with_supp: VectorV4 = parse_v4(
+        "CVSS:4.0/U:Amber/RE:M/V:C/R:U/AU:Y/S:P/SA:N/SI:N/SC:L/VA:N/VI:L/VC:H/UI:N/PR:N/AT:N/AC:L/AV:N"
+    )?
+    // Supplemental metrics do NOT alter numeric score or nomenclature
+    assert with_supp.score().value() == base.score().value()
+    assert with_supp.nomenclature() == .CvssB
+    assert with_supp.to_string() == "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:N/SC:L/SI:N/SA:N/S:P/AU:Y/R:U/V:C/RE:M/U:Amber"
+}
+
+test "v3_environmental_modified_scope_override_both_directions" {
+    // S:C overridden by MS:U lowers environmental score
+    let v_down: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H/MS:U")?
+    assert v_down.base_score().value() == 10.0
+    assert v_down.environmental_score().value() == 9.8
+
+    // S:U overridden by MS:C raises environmental score
+    let v_up: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/MS:C")?
+    assert v_up.base_score().value() == 9.8
+    assert v_up.environmental_score().value() == 10.0
+
+    // CR/IR/AR = Low halves effective impact weight
+    let v_low_req: VectorV3 = parse_v3("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/CR:L/IR:L/AR:L")?
+    assert v_low_req.environmental_score().value() < v_low_req.base_score().value()
+}
+
+test "v2_out_of_order_canonicalization_and_all_optional_variants" {
+    let s_in: str = "AR:ND/IR:H/CR:L/TD:M/CDP:LM/RC:UR/RL:W/E:U/A:P/I:C/C:N/Au:S/AC:M/AV:A"
+    let v: VectorV2 = parse_v2(s_in)?
+    assert v.to_string() == "AV:A/AC:M/Au:S/C:N/I:C/A:P/E:U/RL:W/RC:UR/CDP:LM/TD:M/CR:L/IR:H/AR:ND"
+    assert v.score().value() > 0.0 && v.score().value() <= 10.0
+    assert v.temporal_score().value() <= v.score().value()
+    assert v.environmental_score().value() >= 0.0 && v.environmental_score().value() <= 10.0
+}
+
+test "parse_bytes_range_nonzero_offsets_inside_packed_buffer" {
+    let packed: str = "HEADER|CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H|AV:N/AC:L/Au:N/C:C/I:C/A:C|TAIL"
+    let v3: CvssVector = parse_bytes_range(packed, 7u64, 51u64)?
+    assert v3.version() == .V31
+    assert v3.score_tenths() == 98u16
+    assert v3.severity() == .Critical
+
+    let v2: CvssVector = parse_bytes_range(packed, 52u64, 78u64)?
+    assert v2.version() == .V20
+    assert v2.score_tenths() == 100u16
+    assert v2.severity() == .High
+}
+
+test "v4_all_11_mandatory_missing_metrics_rejected" {
+    assert (try parse_v4("CVSS:4.0/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e1) && e1.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e2) && e2.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e3) && e3.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e4) && e4.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e5) && e5.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VI:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e6) && e6.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VA:H/SC:N/SI:N/SA:N")) is .Err(e7) && e7.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/SC:N/SI:N/SA:N")) is .Err(e8) && e8.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SI:N/SA:N")) is .Err(e9) && e9.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SA:N")) is .Err(e10) && e10.kind == .MissingMandatoryMetricV4
+    assert (try parse_v4("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N")) is .Err(e11) && e11.kind == .MissingMandatoryMetricV4
+}

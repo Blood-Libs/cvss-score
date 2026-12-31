@@ -1,0 +1,1442 @@
+/// CVSS v3.0 & v3.1 metrics, Base/Temporal/Environmental vector parsing,
+/// official FIRST scoring equations (`roundup` v3.0 vs v3.1 Appendix A),
+/// and zero-allocation canonical serialization.
+///
+/// Full semantic parity with `RustSec/cvss` `3.0.0` (`src/v3/`):
+/// - Prefix `"CVSS:3.0"` (`minor_version == 0`) or `"CVSS:3.1"` (`minor_version == 1`).
+/// - ASCII case-insensitive metric names and values (with case-sensitive `"CVSS"` prefix).
+/// - All 22 Base, Temporal, and Environmental metrics + `BaseV3` lightweight strict type.
+/// - Exact `base_score`, `temporal_score`, `environmental_score`, `exploitability`,
+///   `impact`, `severity`, and v3.0 vs v3.1 modified impact exponent (`15` vs `13`).
+/// - Zero heap allocations in `parse_v3_bytes`, `parse_v3_base_bytes`, `format_v3_into`,
+///   `format_v3_base_into`, and all scoring methods.
+namespace cvss_score
+
+// ---------------------------------------------------------------------------
+// Fast Exact Integer Powers (verified 0-diff vs IEEE powf across all CVSS v3 inputs)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn pow15_f64(x: f64) -> f64 {
+    let x2: f64 = x * x
+    let x4: f64 = x2 * x2
+    let x8: f64 = x4 * x4
+    x8 * x4 * x2 * x
+}
+
+@inline(always)
+priv fn pow13_f64(x: f64) -> f64 {
+    let x2: f64 = x * x
+    let x4: f64 = x2 * x2
+    let x8: f64 = x4 * x4
+    x8 * x4 * x
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Metric Type Enum
+// ---------------------------------------------------------------------------
+
+/// CVSS v3.0 / v3.1 metric identifier (all 22 Base, Temporal, and Environmental metrics).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3MetricType {
+    A
+    AC
+    AV
+    C
+    I
+    PR
+    S
+    UI
+    E
+    RL
+    RC
+    CR
+    IR
+    AR
+    MAV
+    MAC
+    MPR
+    MUI
+    MS
+    MC
+    MI
+    MA
+}
+
+/// Canonical acronym for a CVSS v3.x metric.
+pub fn V3MetricType.name(m: V3MetricType) -> str {
+    match m {
+        .A => "A",
+        .AC => "AC",
+        .AV => "AV",
+        .C => "C",
+        .I => "I",
+        .PR => "PR",
+        .S => "S",
+        .UI => "UI",
+        .E => "E",
+        .RL => "RL",
+        .RC => "RC",
+        .CR => "CR",
+        .IR => "IR",
+        .AR => "AR",
+        .MAV => "MAV",
+        .MAC => "MAC",
+        .MPR => "MPR",
+        .MUI => "MUI",
+        .MS => "MS",
+        .MC => "MC",
+        .MI => "MI",
+        .MA => "MA",
+    }
+}
+
+/// Official FIRST description for a CVSS v3.x metric.
+pub fn V3MetricType.description(m: V3MetricType) -> str {
+    match m {
+        .A => "Availability Impact",
+        .AC => "Attack Complexity",
+        .AV => "Attack Vector",
+        .C => "Confidentiality Impact",
+        .I => "Integrity Impact",
+        .PR => "Privileges Required",
+        .S => "Scope",
+        .UI => "User Interaction",
+        .E => "Exploit Code Maturity",
+        .RL => "Remediation Level",
+        .RC => "Report Confidence",
+        .CR => "Confidentiality Requirements",
+        .IR => "Integrity Requirements",
+        .AR => "Availability Requirements",
+        .MAV => "Modified Attack Vector",
+        .MAC => "Modified Attack Complexity",
+        .MPR => "Modified Privileges Required",
+        .MUI => "Modified User Interaction",
+        .MS => "Modified Scope",
+        .MC => "Modified Confidentiality",
+        .MI => "Modified Integrity",
+        .MA => "Modified Availability",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Base Metric Value Enums
+// ---------------------------------------------------------------------------
+
+/// CVSS v3.x Attack Vector (`AV`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3AttackVector {
+    /// Physical (`P`, `0.20`).
+    Physical
+    /// Local (`L`, `0.55`).
+    Local
+    /// Adjacent (`A`, `0.62`).
+    Adjacent
+    /// Network (`N`, `0.85`).
+    Network
+}
+
+@inline(always)
+pub fn V3AttackVector.score(v: V3AttackVector) -> f64 {
+    match v {
+        .Physical => 0.20,
+        .Local => 0.55,
+        .Adjacent => 0.62,
+        .Network => 0.85,
+    }
+}
+
+@inline(always)
+pub fn V3AttackVector.as_str(v: V3AttackVector) -> str {
+    match v {
+        .Physical => "P",
+        .Local => "L",
+        .Adjacent => "A",
+        .Network => "N",
+    }
+}
+
+@inline(always)
+priv fn v3_av_byte(v: V3AttackVector) -> u8 {
+    match v {
+        .Physical => 0x50u8,
+        .Local => 0x4Cu8,
+        .Adjacent => 0x41u8,
+        .Network => 0x4Eu8,
+    }
+}
+
+/// CVSS v3.x Attack Complexity (`AC`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3AttackComplexity {
+    /// High (`H`, `0.44`).
+    High
+    /// Low (`L`, `0.77`).
+    Low
+}
+
+@inline(always)
+pub fn V3AttackComplexity.score(v: V3AttackComplexity) -> f64 {
+    match v {
+        .High => 0.44,
+        .Low => 0.77,
+    }
+}
+
+@inline(always)
+pub fn V3AttackComplexity.as_str(v: V3AttackComplexity) -> str {
+    match v {
+        .High => "H",
+        .Low => "L",
+    }
+}
+
+@inline(always)
+priv fn v3_ac_byte(v: V3AttackComplexity) -> u8 {
+    match v {
+        .High => 0x48u8,
+        .Low => 0x4Cu8,
+    }
+}
+
+/// CVSS v3.x Privileges Required (`PR`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3PrivilegesRequired {
+    /// High (`H`: `0.27` unchanged, `0.50` changed).
+    High
+    /// Low (`L`: `0.62` unchanged, `0.68` changed).
+    Low
+    /// None (`N`: `0.85`).
+    None
+}
+
+@inline(always)
+pub fn V3PrivilegesRequired.scoped_score(v: V3PrivilegesRequired, scope_changed: bool) -> f64 {
+    match v {
+        .High => if scope_changed { 0.50 } else { 0.27 },
+        .Low => if scope_changed { 0.68 } else { 0.62 },
+        .None => 0.85,
+    }
+}
+
+@inline(always)
+pub fn V3PrivilegesRequired.score(v: V3PrivilegesRequired) -> f64 {
+    v.scoped_score(false)
+}
+
+@inline(always)
+pub fn V3PrivilegesRequired.as_str(v: V3PrivilegesRequired) -> str {
+    match v {
+        .High => "H",
+        .Low => "L",
+        .None => "N",
+    }
+}
+
+@inline(always)
+priv fn v3_pr_byte(v: V3PrivilegesRequired) -> u8 {
+    match v {
+        .High => 0x48u8,
+        .Low => 0x4Cu8,
+        .None => 0x4Eu8,
+    }
+}
+
+/// CVSS v3.x User Interaction (`UI`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3UserInteraction {
+    /// Required (`R`, `0.62`).
+    Required
+    /// None (`N`, `0.85`).
+    None
+}
+
+@inline(always)
+pub fn V3UserInteraction.score(v: V3UserInteraction) -> f64 {
+    match v {
+        .Required => 0.62,
+        .None => 0.85,
+    }
+}
+
+@inline(always)
+pub fn V3UserInteraction.as_str(v: V3UserInteraction) -> str {
+    match v {
+        .Required => "R",
+        .None => "N",
+    }
+}
+
+@inline(always)
+priv fn v3_ui_byte(v: V3UserInteraction) -> u8 {
+    match v {
+        .Required => 0x52u8,
+        .None => 0x4Eu8,
+    }
+}
+
+/// CVSS v3.x Scope (`S`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3Scope {
+    /// Unchanged (`U`).
+    Unchanged
+    /// Changed (`C`).
+    Changed
+}
+
+@inline(always)
+pub fn V3Scope.is_changed(v: V3Scope) -> bool {
+    v is .Changed
+}
+
+@inline(always)
+pub fn V3Scope.as_str(v: V3Scope) -> str {
+    match v {
+        .Unchanged => "U",
+        .Changed => "C",
+    }
+}
+
+@inline(always)
+priv fn v3_scope_byte(v: V3Scope) -> u8 {
+    match v {
+        .Unchanged => 0x55u8,
+        .Changed => 0x43u8,
+    }
+}
+
+/// CVSS v3.x Confidentiality / Integrity / Availability Impact (`C`, `I`, `A`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3Impact {
+    /// None (`N`, `0.0`).
+    None
+    /// Low (`L`, `0.22`).
+    Low
+    /// High (`H`, `0.56`).
+    High
+}
+
+@inline(always)
+pub fn V3Impact.score(v: V3Impact) -> f64 {
+    match v {
+        .None => 0.0,
+        .Low => 0.22,
+        .High => 0.56,
+    }
+}
+
+@inline(always)
+pub fn V3Impact.as_str(v: V3Impact) -> str {
+    match v {
+        .None => "N",
+        .Low => "L",
+        .High => "H",
+    }
+}
+
+@inline(always)
+priv fn v3_impact_byte(v: V3Impact) -> u8 {
+    match v {
+        .None => 0x4Eu8,
+        .Low => 0x4Cu8,
+        .High => 0x48u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Temporal & Environmental Metric Value Enums
+// ---------------------------------------------------------------------------
+
+/// CVSS v3.x Exploit Code Maturity (`E`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3ExploitCodeMaturity {
+    /// Not Defined (`X`, `1.0`).
+    NotDefined
+    /// High (`H`, `1.0`).
+    High
+    /// Functional (`F`, `0.97`).
+    Functional
+    /// Proof-of-Concept (`P`, `0.94`).
+    ProofOfConcept
+    /// Unproven (`U`, `0.91`).
+    Unproven
+}
+
+@inline(always)
+pub fn V3ExploitCodeMaturity.score(v: V3ExploitCodeMaturity) -> f64 {
+    match v {
+        .NotDefined => 1.0,
+        .High => 1.0,
+        .Functional => 0.97,
+        .ProofOfConcept => 0.94,
+        .Unproven => 0.91,
+    }
+}
+
+@inline(always)
+pub fn V3ExploitCodeMaturity.as_str(v: V3ExploitCodeMaturity) -> str {
+    match v {
+        .NotDefined => "X",
+        .High => "H",
+        .Functional => "F",
+        .ProofOfConcept => "P",
+        .Unproven => "U",
+    }
+}
+
+@inline(always)
+priv fn v3_e_byte(v: V3ExploitCodeMaturity) -> u8 {
+    match v {
+        .NotDefined => 0x58u8,
+        .High => 0x48u8,
+        .Functional => 0x46u8,
+        .ProofOfConcept => 0x50u8,
+        .Unproven => 0x55u8,
+    }
+}
+
+/// CVSS v3.x Remediation Level (`RL`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3RemediationLevel {
+    /// Not Defined (`X`, `1.0`).
+    NotDefined
+    /// Unavailable (`U`, `1.0`).
+    Unavailable
+    /// Workaround (`W`, `0.97`).
+    Workaround
+    /// Temporary Fix (`T`, `0.96`).
+    TemporaryFix
+    /// Official Fix (`O`, `0.95`).
+    OfficialFix
+}
+
+@inline(always)
+pub fn V3RemediationLevel.score(v: V3RemediationLevel) -> f64 {
+    match v {
+        .NotDefined => 1.0,
+        .Unavailable => 1.0,
+        .Workaround => 0.97,
+        .TemporaryFix => 0.96,
+        .OfficialFix => 0.95,
+    }
+}
+
+@inline(always)
+pub fn V3RemediationLevel.as_str(v: V3RemediationLevel) -> str {
+    match v {
+        .NotDefined => "X",
+        .Unavailable => "U",
+        .Workaround => "W",
+        .TemporaryFix => "T",
+        .OfficialFix => "O",
+    }
+}
+
+@inline(always)
+priv fn v3_rl_byte(v: V3RemediationLevel) -> u8 {
+    match v {
+        .NotDefined => 0x58u8,
+        .Unavailable => 0x55u8,
+        .Workaround => 0x57u8,
+        .TemporaryFix => 0x54u8,
+        .OfficialFix => 0x4Fu8,
+    }
+}
+
+/// CVSS v3.x Report Confidence (`RC`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3ReportConfidence {
+    /// Not Defined (`X`, `1.0`).
+    NotDefined
+    /// Confirmed (`C`, `1.0`).
+    Confirmed
+    /// Reasonable (`R`, `0.96`).
+    Reasonable
+    /// Unknown (`U`, `0.92`).
+    Unknown
+}
+
+@inline(always)
+pub fn V3ReportConfidence.score(v: V3ReportConfidence) -> f64 {
+    match v {
+        .NotDefined => 1.0,
+        .Confirmed => 1.0,
+        .Reasonable => 0.96,
+        .Unknown => 0.92,
+    }
+}
+
+@inline(always)
+pub fn V3ReportConfidence.as_str(v: V3ReportConfidence) -> str {
+    match v {
+        .NotDefined => "X",
+        .Confirmed => "C",
+        .Reasonable => "R",
+        .Unknown => "U",
+    }
+}
+
+@inline(always)
+priv fn v3_rc_byte(v: V3ReportConfidence) -> u8 {
+    match v {
+        .NotDefined => 0x58u8,
+        .Confirmed => 0x43u8,
+        .Reasonable => 0x52u8,
+        .Unknown => 0x55u8,
+    }
+}
+
+/// CVSS v3.x Environmental Security Requirement (`CR`, `IR`, `AR`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3SecurityRequirement {
+    /// Not Defined (`X`, `1.0`).
+    NotDefined
+    /// Low (`L`, `0.5`).
+    Low
+    /// Medium (`M`, `1.0`).
+    Medium
+    /// High (`H`, `1.5`).
+    High
+}
+
+@inline(always)
+pub fn V3SecurityRequirement.score(v: V3SecurityRequirement) -> f64 {
+    match v {
+        .NotDefined => 1.0,
+        .Low => 0.5,
+        .Medium => 1.0,
+        .High => 1.5,
+    }
+}
+
+@inline(always)
+pub fn V3SecurityRequirement.as_str(v: V3SecurityRequirement) -> str {
+    match v {
+        .NotDefined => "X",
+        .Low => "L",
+        .Medium => "M",
+        .High => "H",
+    }
+}
+
+@inline(always)
+priv fn v3_req_byte(v: V3SecurityRequirement) -> u8 {
+    match v {
+        .NotDefined => 0x58u8,
+        .Low => 0x4Cu8,
+        .Medium => 0x4Du8,
+        .High => 0x48u8,
+    }
+}
+
+/// Generic wrapper for CVSS v3.x Modified Environmental metrics (`NotDefined` (`X`) or `Modified(T)`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum V3Modified<T> {
+    NotDefined
+    Modified(T)
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Compact Base-Only Vector (`BaseV3`) & Full Vector (`VectorV3`)
+// ---------------------------------------------------------------------------
+
+/// Compact CVSS v3.0 / v3.1 Base-only vector (all 8 base metrics required).
+@derive(Copy, Eq, Hash, Show)
+pub struct BaseV3 {
+    /// Minor version (`0` for `CVSS:3.0`, `1` for `CVSS:3.1`).
+    pub minor_version: u8
+    /// Attack Vector (`AV`).
+    pub av: V3AttackVector
+    /// Attack Complexity (`AC`).
+    pub ac: V3AttackComplexity
+    /// Privileges Required (`PR`).
+    pub pr: V3PrivilegesRequired
+    /// User Interaction (`UI`).
+    pub ui: V3UserInteraction
+    /// Scope (`S`).
+    pub s: V3Scope
+    /// Confidentiality Impact (`C`).
+    pub c: V3Impact
+    /// Integrity Impact (`I`).
+    pub i: V3Impact
+    /// Availability Impact (`A`).
+    pub a: V3Impact
+}
+
+/// Full CVSS v3.0 / v3.1 vector (Base, Temporal, and Environmental metric groups).
+@derive(Copy, Eq, Hash, Show)
+pub struct VectorV3 {
+    /// Minor version (`0` for `CVSS:3.0`, `1` for `CVSS:3.1`).
+    pub minor_version: u8
+    pub av: Option<V3AttackVector>
+    pub ac: Option<V3AttackComplexity>
+    pub pr: Option<V3PrivilegesRequired>
+    pub ui: Option<V3UserInteraction>
+    pub s: Option<V3Scope>
+    pub c: Option<V3Impact>
+    pub i: Option<V3Impact>
+    pub a: Option<V3Impact>
+    pub e: Option<V3ExploitCodeMaturity>
+    pub rl: Option<V3RemediationLevel>
+    pub rc: Option<V3ReportConfidence>
+    pub cr: Option<V3SecurityRequirement>
+    pub ir: Option<V3SecurityRequirement>
+    pub ar: Option<V3SecurityRequirement>
+    pub mav: Option<V3Modified<V3AttackVector>>
+    pub mac: Option<V3Modified<V3AttackComplexity>>
+    pub mpr: Option<V3Modified<V3PrivilegesRequired>>
+    pub mui: Option<V3Modified<V3UserInteraction>>
+    pub ms: Option<V3Modified<V3Scope>>
+    pub mc: Option<V3Modified<V3Impact>>
+    pub mi: Option<V3Modified<V3Impact>>
+    pub ma: Option<V3Modified<V3Impact>>
+}
+
+/// Construct an empty CVSS v3.x vector with the given minor version (`0` or `1`).
+pub fn VectorV3.empty(minor_version: u8) -> VectorV3 {
+    VectorV3 {
+        minor_version: minor_version,
+        av: .None,
+        ac: .None,
+        pr: .None,
+        ui: .None,
+        s: .None,
+        c: .None,
+        i: .None,
+        a: .None,
+        e: .None,
+        rl: .None,
+        rc: .None,
+        cr: .None,
+        ir: .None,
+        ar: .None,
+        mav: .None,
+        mac: .None,
+        mpr: .None,
+        mui: .None,
+        ms: .None,
+        mc: .None,
+        mi: .None,
+        ma: .None,
+    }
+}
+
+/// Default empty CVSS v3.0 vector (`minor_version = 0`, matching `cvss::v3::Vector::default()`).
+pub fn VectorV3.default() -> VectorV3 {
+    VectorV3.empty(0u8)
+}
+
+/// Convert a [[BaseV3]] into a full [[VectorV3]].
+pub fn BaseV3.to_vector(b: BaseV3) -> VectorV3 {
+    let v: VectorV3 = VectorV3.empty(b.minor_version)
+    v.av = .Some(b.av)
+    v.ac = .Some(b.ac)
+    v.pr = .Some(b.pr)
+    v.ui = .Some(b.ui)
+    v.s = .Some(b.s)
+    v.c = .Some(b.c)
+    v.i = .Some(b.i)
+    v.a = .Some(b.a)
+    v
+}
+
+/// Returns `true` if all 8 mandatory CVSS v3.x Base metrics are populated.
+@inline(always)
+pub fn VectorV3.is_complete_base(v: VectorV3) -> bool {
+    v.av.is_some()
+        && v.ac.is_some()
+        && v.pr.is_some()
+        && v.ui.is_some()
+        && v.s.is_some()
+        && v.c.is_some()
+        && v.i.is_some()
+        && v.a.is_some()
+}
+
+/// Extract a [[BaseV3]] if all 8 base metrics are present.
+pub fn VectorV3.to_base(v: VectorV3) -> Option<BaseV3> {
+    let .Some(av) = v.av else { return .None }
+    let .Some(ac) = v.ac else { return .None }
+    let .Some(pr) = v.pr else { return .None }
+    let .Some(ui) = v.ui else { return .None }
+    let .Some(s) = v.s else { return .None }
+    let .Some(c) = v.c else { return .None }
+    let .Some(i) = v.i else { return .None }
+    let .Some(a) = v.a else { return .None }
+    .Some(BaseV3 {
+        minor_version: v.minor_version,
+        av: av,
+        ac: ac,
+        pr: pr,
+        ui: ui,
+        s: s,
+        c: c,
+        i: i,
+        a: a,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Scoring Equations (Base, Temporal, Environmental)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn v3_base_calc(
+    minor_version: u8,
+    av_s: f64,
+    ac_s: f64,
+    pr_s: f64,
+    ui_s: f64,
+    scope_changed: bool,
+    c_s: f64,
+    i_s: f64,
+    a_s: f64,
+) -> Score {
+    let exploitability: f64 = 8.22 * av_s * ac_s * pr_s * ui_s
+    let prod: f64 = (1.0 - c_s) * (1.0 - i_s) * (1.0 - a_s)
+    let iss: f64 = 1.0 - std.f64.abs(prod)
+
+    let iss_scoped: f64 = if !scope_changed {
+        6.42 * iss
+    } else {
+        (7.52 * (iss - 0.029)) - (3.25 * pow15_f64(iss - 0.02))
+    }
+
+    let raw: f64 = if iss_scoped <= 0.0 {
+        0.0
+    } else if !scope_changed {
+        let sum: f64 = iss_scoped + exploitability
+        if sum < 10.0 { sum } else { 10.0 }
+    } else {
+        let sum: f64 = 1.08 * (iss_scoped + exploitability)
+        if sum < 10.0 { sum } else { 10.0 }
+    }
+    Score.new(roundup_v3(raw, minor_version))
+}
+
+/// Calculate CVSS v3.x Base Score for a [[BaseV3]].
+@inline(always)
+pub fn BaseV3.score(b: BaseV3) -> Score {
+    let sc: bool = b.s.is_changed()
+    v3_base_calc(
+        b.minor_version,
+        b.av.score(),
+        b.ac.score(),
+        b.pr.scoped_score(sc),
+        b.ui.score(),
+        sc,
+        b.c.score(),
+        b.i.score(),
+        b.a.score(),
+    )
+}
+
+/// Qualitative [[Severity]] for a [[BaseV3]].
+@inline(always)
+pub fn BaseV3.severity(b: BaseV3) -> Severity {
+    b.score().severity()
+}
+
+/// Returns `true` if `S:C` (Scope Changed) is set on this [[VectorV3]].
+@inline(always)
+pub fn VectorV3.is_scope_changed(v: VectorV3) -> bool {
+    match v.s {
+        .Some(sc) => sc.is_changed(),
+        .None => false,
+    }
+}
+
+/// Calculate CVSS v3.x Base Exploitability sub-score.
+@inline(always)
+pub fn VectorV3.exploitability(v: VectorV3) -> Score {
+    let sc: bool = v.is_scope_changed()
+    let av_s: f64 = match v.av { .Some(m) => m.score(), .None => 0.0 }
+    let ac_s: f64 = match v.ac { .Some(m) => m.score(), .None => 0.0 }
+    let ui_s: f64 = match v.ui { .Some(m) => m.score(), .None => 0.0 }
+    let pr_s: f64 = match v.pr { .Some(m) => m.scoped_score(sc), .None => 0.0 }
+    Score.new(8.22 * av_s * ac_s * pr_s * ui_s)
+}
+
+/// Calculate CVSS v3.x Base Impact Sub-Score (ISS).
+@inline(always)
+pub fn VectorV3.impact(v: VectorV3) -> Score {
+    let c_s: f64 = match v.c { .Some(m) => m.score(), .None => 0.0 }
+    let i_s: f64 = match v.i { .Some(m) => m.score(), .None => 0.0 }
+    let a_s: f64 = match v.a { .Some(m) => m.score(), .None => 0.0 }
+    Score.new(1.0 - std.f64.abs((1.0 - c_s) * (1.0 - i_s) * (1.0 - a_s)))
+}
+
+/// Calculate CVSS v3.x Base Score (`0.0..=10.0`).
+@inline(always)
+pub fn VectorV3.base_score(v: VectorV3) -> Score {
+    let sc: bool = v.is_scope_changed()
+    let av_s: f64 = match v.av { .Some(m) => m.score(), .None => 0.0 }
+    let ac_s: f64 = match v.ac { .Some(m) => m.score(), .None => 0.0 }
+    let pr_s: f64 = match v.pr { .Some(m) => m.scoped_score(sc), .None => 0.0 }
+    let ui_s: f64 = match v.ui { .Some(m) => m.score(), .None => 0.0 }
+    let c_s: f64 = match v.c { .Some(m) => m.score(), .None => 0.0 }
+    let i_s: f64 = match v.i { .Some(m) => m.score(), .None => 0.0 }
+    let a_s: f64 = match v.a { .Some(m) => m.score(), .None => 0.0 }
+    v3_base_calc(v.minor_version, av_s, ac_s, pr_s, ui_s, sc, c_s, i_s, a_s)
+}
+
+/// Alias for [[VectorV3.base_score]].
+@inline(always)
+pub fn VectorV3.score(v: VectorV3) -> Score {
+    v.base_score()
+}
+
+/// Qualitative [[Severity]] for this [[VectorV3]] (derived from Base Score).
+@inline(always)
+pub fn VectorV3.severity(v: VectorV3) -> Severity {
+    v.base_score().severity()
+}
+
+/// Calculate CVSS v3.x Temporal Score (`0.0..=10.0`).
+@inline(always)
+pub fn VectorV3.temporal_score(v: VectorV3) -> Score {
+    let base: f64 = v.base_score().raw
+    let e_s: f64 = match v.e { .Some(m) => m.score(), .None => 1.0 }
+    let rl_s: f64 = match v.rl { .Some(m) => m.score(), .None => 1.0 }
+    let rc_s: f64 = match v.rc { .Some(m) => m.score(), .None => 1.0 }
+    Score.new(roundup_v3(base * e_s * rl_s * rc_s, v.minor_version))
+}
+
+@inline(always)
+priv fn v3_is_modified_scope_changed(v: VectorV3) -> bool {
+    match v.ms {
+        .Some(.Modified(sc)) => sc.is_changed(),
+        _ => v.is_scope_changed(),
+    }
+}
+
+/// Calculate CVSS v3.x Environmental Score (`0.0..=10.0`), honoring v3.0 (`^15`) vs v3.1 (`^13`).
+@inline(always)
+pub fn VectorV3.environmental_score(v: VectorV3) -> Score {
+    let msc: bool = v3_is_modified_scope_changed(v)
+
+    let cr_s: f64 = match v.cr { .Some(m) => m.score(), .None => 1.0 }
+    let ir_s: f64 = match v.ir { .Some(m) => m.score(), .None => 1.0 }
+    let ar_s: f64 = match v.ar { .Some(m) => m.score(), .None => 1.0 }
+
+    let c_s: f64 = match v.mc {
+        .Some(.Modified(m)) => m.score(),
+        _ => match v.c { .Some(b) => b.score(), .None => 0.0 },
+    }
+    let i_s: f64 = match v.mi {
+        .Some(.Modified(m)) => m.score(),
+        _ => match v.i { .Some(b) => b.score(), .None => 0.0 },
+    }
+    let a_s: f64 = match v.ma {
+        .Some(.Modified(m)) => m.score(),
+        _ => match v.a { .Some(b) => b.score(), .None => 0.0 },
+    }
+
+    let miss_raw: f64 = 1.0 - (1.0 - cr_s * c_s) * (1.0 - ir_s * i_s) * (1.0 - ar_s * a_s)
+    let miss: f64 = if miss_raw < 0.915 { miss_raw } else { 0.915 }
+
+    let mod_impact: f64 = if msc {
+        if v.minor_version == 0u8 {
+            7.52 * (miss - 0.029) - 3.25 * pow15_f64(miss - 0.02)
+        } else {
+            7.52 * (miss - 0.029) - 3.25 * pow13_f64(miss * 0.9731 - 0.02)
+        }
+    } else {
+        6.42 * miss
+    }
+
+    if mod_impact <= 0.0 {
+        return Score.new(0.0)
+    }
+
+    let av_s: f64 = match v.mav {
+        .Some(.Modified(m)) => m.score(),
+        _ => match v.av { .Some(b) => b.score(), .None => 0.0 },
+    }
+    let ac_s: f64 = match v.mac {
+        .Some(.Modified(m)) => m.score(),
+        _ => match v.ac { .Some(b) => b.score(), .None => 0.0 },
+    }
+    let pr_s: f64 = match v.mpr {
+        .Some(.Modified(m)) => m.scoped_score(msc),
+        _ => match v.pr { .Some(b) => b.scoped_score(msc), .None => 0.0 },
+    }
+    let ui_s: f64 = match v.mui {
+        .Some(.Modified(m)) => m.score(),
+        _ => match v.ui { .Some(b) => b.score(), .None => 0.0 },
+    }
+    let mod_exp: f64 = 8.22 * av_s * ac_s * pr_s * ui_s
+
+    let e_s: f64 = match v.e { .Some(m) => m.score(), .None => 1.0 }
+    let rl_s: f64 = match v.rl { .Some(m) => m.score(), .None => 1.0 }
+    let rc_s: f64 = match v.rc { .Some(m) => m.score(), .None => 1.0 }
+
+    let inner: f64 = if !msc {
+        let sum: f64 = mod_impact + mod_exp
+        if sum < 10.0 { sum } else { 10.0 }
+    } else {
+        let sum: f64 = 1.08 * (mod_impact + mod_exp)
+        if sum < 10.0 { sum } else { 10.0 }
+    }
+    let env_raw: f64 = roundup_v3(inner, v.minor_version) * e_s * rl_s * rc_s
+    Score.new(roundup_v3(env_raw, v.minor_version))
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Zero-Alloc Parser
+// ---------------------------------------------------------------------------
+
+priv const V3_BIT_AV: u64 = 1u64 << 0u64
+priv const V3_BIT_AC: u64 = 1u64 << 1u64
+priv const V3_BIT_PR: u64 = 1u64 << 2u64
+priv const V3_BIT_UI: u64 = 1u64 << 3u64
+priv const V3_BIT_S: u64 = 1u64 << 4u64
+priv const V3_BIT_C: u64 = 1u64 << 5u64
+priv const V3_BIT_I: u64 = 1u64 << 6u64
+priv const V3_BIT_A: u64 = 1u64 << 7u64
+priv const V3_BIT_E: u64 = 1u64 << 8u64
+priv const V3_BIT_RL: u64 = 1u64 << 9u64
+priv const V3_BIT_RC: u64 = 1u64 << 10u64
+priv const V3_BIT_CR: u64 = 1u64 << 11u64
+priv const V3_BIT_IR: u64 = 1u64 << 12u64
+priv const V3_BIT_AR: u64 = 1u64 << 13u64
+priv const V3_BIT_MAV: u64 = 1u64 << 14u64
+priv const V3_BIT_MAC: u64 = 1u64 << 15u64
+priv const V3_BIT_MPR: u64 = 1u64 << 16u64
+priv const V3_BIT_MUI: u64 = 1u64 << 17u64
+priv const V3_BIT_MS: u64 = 1u64 << 18u64
+priv const V3_BIT_MC: u64 = 1u64 << 19u64
+priv const V3_BIT_MI: u64 = 1u64 << 20u64
+priv const V3_BIT_MA: u64 = 1u64 << 21u64
+
+@inline(always)
+priv fn parse_v3_av_val(c: u8, at: u64) -> V3AttackVector fails { CvssError } {
+    match c {
+        0x50u8 => .Physical,
+        0x4Cu8 => .Local,
+        0x41u8 => .Adjacent,
+        0x4Eu8 => .Network,
+        _ => fail CvssError.new(.InvalidMetricV3, at, 1u8),
+    }
+}
+
+@inline(always)
+priv fn parse_v3_ac_val(c: u8, at: u64) -> V3AttackComplexity fails { CvssError } {
+    match c {
+        0x48u8 => .High,
+        0x4Cu8 => .Low,
+        _ => fail CvssError.new(.InvalidMetricV3, at, 2u8),
+    }
+}
+
+@inline(always)
+priv fn parse_v3_pr_val(c: u8, at: u64) -> V3PrivilegesRequired fails { CvssError } {
+    match c {
+        0x48u8 => .High,
+        0x4Cu8 => .Low,
+        0x4Eu8 => .None,
+        _ => fail CvssError.new(.InvalidMetricV3, at, 3u8),
+    }
+}
+
+@inline(always)
+priv fn parse_v3_ui_val(c: u8, at: u64) -> V3UserInteraction fails { CvssError } {
+    match c {
+        0x52u8 => .Required,
+        0x4Eu8 => .None,
+        _ => fail CvssError.new(.InvalidMetricV3, at, 4u8),
+    }
+}
+
+@inline(always)
+priv fn parse_v3_scope_val(c: u8, at: u64) -> V3Scope fails { CvssError } {
+    match c {
+        0x55u8 => .Unchanged,
+        0x43u8 => .Changed,
+        _ => fail CvssError.new(.InvalidMetricV3, at, 5u8),
+    }
+}
+
+@inline(always)
+priv fn parse_v3_impact_val(c: u8, at: u64, code: u8) -> V3Impact fails { CvssError } {
+    match c {
+        0x4Eu8 => .None,
+        0x4Cu8 => .Low,
+        0x48u8 => .High,
+        _ => fail CvssError.new(.InvalidMetricV3, at, code),
+    }
+}
+
+@inline(always)
+priv fn parse_v3_req_val(c: u8, at: u64, code: u8) -> V3SecurityRequirement fails { CvssError } {
+    match c {
+        0x58u8 => .NotDefined,
+        0x4Cu8 => .Low,
+        0x4Du8 => .Medium,
+        0x48u8 => .High,
+        _ => fail CvssError.new(.InvalidMetricV3, at, code),
+    }
+}
+
+/// Parse a CVSS v3.0 or v3.1 vector from `data[start..end]` with zero heap allocations.
+/// Matches `cvss::v3::Vector::from_str` semantics (prefix `"CVSS:3.0"` or `"CVSS:3.1"`,
+/// case-insensitive metrics, duplicate rejection, optional base/temporal/environmental).
+pub fn parse_v3_bytes_range(data: [u8], start: u64, end: u64) -> VectorV3 fails { CvssError } {
+    if start >= end {
+        fail CvssError.at_pos(.InvalidComponent, start)
+    }
+
+    // Parse first component: "CVSS:3.0" or "CVSS:3.1"
+    let pos: u64 = start
+    let colon: u64 = end
+    let colon_count: u64 = 0u64
+    while pos < end && data[pos] != 0x2Fu8 {
+        if data[pos] == 0x3Au8 {
+            if colon_count == 0u64 {
+                colon = pos
+            }
+            colon_count += 1u64
+        }
+        pos += 1u64
+    }
+    if colon_count != 1u64 {
+        fail CvssError.at_pos(.InvalidComponent, start)
+    }
+    // Check prefix == "CVSS" (exact case)
+    if (colon - start) != 4u64
+        || data[start] != 0x43u8
+        || data[start + 1u64] != 0x56u8
+        || data[start + 2u64] != 0x53u8
+        || data[start + 3u64] != 0x53u8
+    {
+        fail CvssError.at_pos(.InvalidPrefix, start)
+    }
+    // Check version == "3.0" or "3.1"
+    let vs0: u64 = colon + 1u64
+    if (pos - vs0) != 3u64 || data[vs0] != 0x33u8 || data[vs0 + 1u64] != 0x2Eu8 {
+        fail CvssError.at_pos(.UnsupportedVersion, vs0)
+    }
+    let minor: u8 = if data[vs0 + 2u64] == 0x30u8 {
+        0u8
+    } else if data[vs0 + 2u64] == 0x31u8 {
+        1u8
+    } else {
+        fail CvssError.at_pos(.UnsupportedVersion, vs0)
+    }
+
+    let vec: VectorV3 = VectorV3.empty(minor)
+    if pos == end {
+        return vec
+    }
+
+    // Consume '/' after prefix
+    pos += 1u64
+    if pos == end {
+        fail CvssError.at_pos(.InvalidComponent, pos)
+    }
+
+    let seen: u64 = 0u64
+    while true {
+        let comp_start: u64 = pos
+        let c_pos: u64 = end
+        let c_cnt: u64 = 0u64
+        while pos < end && data[pos] != 0x2Fu8 {
+            if data[pos] == 0x3Au8 {
+                if c_cnt == 0u64 {
+                    c_pos = pos
+                }
+                c_cnt += 1u64
+            }
+            pos += 1u64
+        }
+        let comp_end: u64 = pos
+        if c_cnt != 1u64 {
+            fail CvssError.at_pos(.InvalidComponent, comp_start)
+        }
+
+        let ks: u64 = comp_start
+        let klen: u64 = c_pos - ks
+        let vs: u64 = c_pos + 1u64
+        let vlen: u64 = comp_end - vs
+        // All CVSS v3 metric values are single ASCII characters
+        let vc: u8 = if vlen == 1u64 { ascii_upper(data[vs]) } else { 0u8 }
+
+        if klen == 1u64 {
+            let k0: u8 = ascii_upper(data[ks])
+            match k0 {
+                0x53u8 => {
+                    // S
+                    let m: V3Scope = parse_v3_scope_val(vc, vs)?
+                    if (seen & V3_BIT_S) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 5u8) }
+                    seen |= V3_BIT_S
+                    vec.s = .Some(m)
+                }
+                0x43u8 => {
+                    // C
+                    let m: V3Impact = parse_v3_impact_val(vc, vs, 6u8)?
+                    if (seen & V3_BIT_C) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 6u8) }
+                    seen |= V3_BIT_C
+                    vec.c = .Some(m)
+                }
+                0x49u8 => {
+                    // I
+                    let m: V3Impact = parse_v3_impact_val(vc, vs, 7u8)?
+                    if (seen & V3_BIT_I) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 7u8) }
+                    seen |= V3_BIT_I
+                    vec.i = .Some(m)
+                }
+                0x41u8 => {
+                    // A
+                    let m: V3Impact = parse_v3_impact_val(vc, vs, 8u8)?
+                    if (seen & V3_BIT_A) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 8u8) }
+                    seen |= V3_BIT_A
+                    vec.a = .Some(m)
+                }
+                0x45u8 => {
+                    // E
+                    let m: V3ExploitCodeMaturity = match vc {
+                        0x58u8 => .NotDefined,
+                        0x48u8 => .High,
+                        0x46u8 => .Functional,
+                        0x50u8 => .ProofOfConcept,
+                        0x55u8 => .Unproven,
+                        _ => fail CvssError.new(.InvalidMetricV3, vs, 9u8),
+                    }
+                    if (seen & V3_BIT_E) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 9u8) }
+                    seen |= V3_BIT_E
+                    vec.e = .Some(m)
+                }
+                _ => fail CvssError.at_pos(.UnknownMetric, ks),
+            }
+        } else if klen == 2u64 {
+            let k0: u8 = ascii_upper(data[ks])
+            let k1: u8 = ascii_upper(data[ks + 1u64])
+            if k0 == 0x41u8 && k1 == 0x56u8 {
+                let m: V3AttackVector = parse_v3_av_val(vc, vs)?
+                if (seen & V3_BIT_AV) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 1u8) }
+                seen |= V3_BIT_AV
+                vec.av = .Some(m)
+            } else if k0 == 0x41u8 && k1 == 0x43u8 {
+                let m: V3AttackComplexity = parse_v3_ac_val(vc, vs)?
+                if (seen & V3_BIT_AC) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 2u8) }
+                seen |= V3_BIT_AC
+                vec.ac = .Some(m)
+            } else if k0 == 0x50u8 && k1 == 0x52u8 {
+                let m: V3PrivilegesRequired = parse_v3_pr_val(vc, vs)?
+                if (seen & V3_BIT_PR) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 3u8) }
+                seen |= V3_BIT_PR
+                vec.pr = .Some(m)
+            } else if k0 == 0x55u8 && k1 == 0x49u8 {
+                let m: V3UserInteraction = parse_v3_ui_val(vc, vs)?
+                if (seen & V3_BIT_UI) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 4u8) }
+                seen |= V3_BIT_UI
+                vec.ui = .Some(m)
+            } else if k0 == 0x52u8 && k1 == 0x4Cu8 {
+                // RL
+                let m: V3RemediationLevel = match vc {
+                    0x58u8 => .NotDefined,
+                    0x55u8 => .Unavailable,
+                    0x57u8 => .Workaround,
+                    0x54u8 => .TemporaryFix,
+                    0x4Fu8 => .OfficialFix,
+                    _ => fail CvssError.new(.InvalidMetricV3, vs, 10u8),
+                }
+                if (seen & V3_BIT_RL) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 10u8) }
+                seen |= V3_BIT_RL
+                vec.rl = .Some(m)
+            } else if k0 == 0x52u8 && k1 == 0x43u8 {
+                // RC
+                let m: V3ReportConfidence = match vc {
+                    0x58u8 => .NotDefined,
+                    0x43u8 => .Confirmed,
+                    0x52u8 => .Reasonable,
+                    0x55u8 => .Unknown,
+                    _ => fail CvssError.new(.InvalidMetricV3, vs, 11u8),
+                }
+                if (seen & V3_BIT_RC) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 11u8) }
+                seen |= V3_BIT_RC
+                vec.rc = .Some(m)
+            } else if k0 == 0x43u8 && k1 == 0x52u8 {
+                // CR
+                let m: V3SecurityRequirement = parse_v3_req_val(vc, vs, 12u8)?
+                if (seen & V3_BIT_CR) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 12u8) }
+                seen |= V3_BIT_CR
+                vec.cr = .Some(m)
+            } else if k0 == 0x49u8 && k1 == 0x52u8 {
+                // IR
+                let m: V3SecurityRequirement = parse_v3_req_val(vc, vs, 13u8)?
+                if (seen & V3_BIT_IR) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 13u8) }
+                seen |= V3_BIT_IR
+                vec.ir = .Some(m)
+            } else if k0 == 0x41u8 && k1 == 0x52u8 {
+                // AR
+                let m: V3SecurityRequirement = parse_v3_req_val(vc, vs, 14u8)?
+                if (seen & V3_BIT_AR) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 14u8) }
+                seen |= V3_BIT_AR
+                vec.ar = .Some(m)
+            } else if k0 == 0x4Du8 && k1 == 0x53u8 {
+                // MS
+                let m: V3Modified<V3Scope> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_scope_val(vc, vs)?)
+                }
+                if (seen & V3_BIT_MS) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 19u8) }
+                seen |= V3_BIT_MS
+                vec.ms = .Some(m)
+            } else if k0 == 0x4Du8 && k1 == 0x43u8 {
+                // MC
+                let m: V3Modified<V3Impact> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_impact_val(vc, vs, 20u8)?)
+                }
+                if (seen & V3_BIT_MC) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 20u8) }
+                seen |= V3_BIT_MC
+                vec.mc = .Some(m)
+            } else if k0 == 0x4Du8 && k1 == 0x49u8 {
+                // MI
+                let m: V3Modified<V3Impact> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_impact_val(vc, vs, 21u8)?)
+                }
+                if (seen & V3_BIT_MI) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 21u8) }
+                seen |= V3_BIT_MI
+                vec.mi = .Some(m)
+            } else if k0 == 0x4Du8 && k1 == 0x41u8 {
+                // MA
+                let m: V3Modified<V3Impact> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_impact_val(vc, vs, 22u8)?)
+                }
+                if (seen & V3_BIT_MA) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 22u8) }
+                seen |= V3_BIT_MA
+                vec.ma = .Some(m)
+            } else {
+                fail CvssError.at_pos(.UnknownMetric, ks)
+            }
+        } else if klen == 3u64 && ascii_upper(data[ks]) == 0x4Du8 {
+            let k1: u8 = ascii_upper(data[ks + 1u64])
+            let k2: u8 = ascii_upper(data[ks + 2u64])
+            if k1 == 0x41u8 && k2 == 0x56u8 {
+                // MAV
+                let m: V3Modified<V3AttackVector> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_av_val(vc, vs)?)
+                }
+                if (seen & V3_BIT_MAV) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 15u8) }
+                seen |= V3_BIT_MAV
+                vec.mav = .Some(m)
+            } else if k1 == 0x41u8 && k2 == 0x43u8 {
+                // MAC
+                let m: V3Modified<V3AttackComplexity> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_ac_val(vc, vs)?)
+                }
+                if (seen & V3_BIT_MAC) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 16u8) }
+                seen |= V3_BIT_MAC
+                vec.mac = .Some(m)
+            } else if k1 == 0x50u8 && k2 == 0x52u8 {
+                // MPR
+                let m: V3Modified<V3PrivilegesRequired> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_pr_val(vc, vs)?)
+                }
+                if (seen & V3_BIT_MPR) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 17u8) }
+                seen |= V3_BIT_MPR
+                vec.mpr = .Some(m)
+            } else if k1 == 0x55u8 && k2 == 0x49u8 {
+                // MUI
+                let m: V3Modified<V3UserInteraction> = if vc == 0x58u8 {
+                    .NotDefined
+                } else {
+                    .Modified(parse_v3_ui_val(vc, vs)?)
+                }
+                if (seen & V3_BIT_MUI) != 0u64 { fail CvssError.new(.DuplicateMetricV3, ks, 18u8) }
+                seen |= V3_BIT_MUI
+                vec.mui = .Some(m)
+            } else {
+                fail CvssError.at_pos(.UnknownMetric, ks)
+            }
+        } else {
+            fail CvssError.at_pos(.UnknownMetric, ks)
+        }
+
+        if pos == end {
+            break
+        }
+        pos += 1u64
+        if pos == end {
+            fail CvssError.at_pos(.InvalidComponent, pos)
+        }
+    }
+
+    vec
+}
+
+/// Parse a CVSS v3.0 or v3.1 vector from a byte slice with zero heap allocations.
+@inline(always)
+pub fn parse_v3_bytes(input: [u8]) -> VectorV3 fails { CvssError } {
+    parse_v3_bytes_range(input, 0u64, input.len())?
+}
+
+/// Parse a CVSS v3.0 or v3.1 vector from a string (zero heap allocations).
+@inline(always)
+pub fn parse_v3(s: str) -> VectorV3 fails { CvssError } {
+    parse_v3_bytes_range(s, 0u64, s.len())?
+}
+
+/// Parse a strict CVSS v3.0 / v3.1 Base vector (requiring all 8 base metrics to be present).
+pub fn parse_v3_base_bytes(input: [u8]) -> BaseV3 fails { CvssError } {
+    let v: VectorV3 = parse_v3_bytes(input)?
+    if v.to_base() is .Some(b) {
+        return b
+    }
+    let code: u8 = if v.av.is_none() {
+        1u8
+    } else if v.ac.is_none() {
+        2u8
+    } else if v.pr.is_none() {
+        3u8
+    } else if v.ui.is_none() {
+        4u8
+    } else if v.s.is_none() {
+        5u8
+    } else if v.c.is_none() {
+        6u8
+    } else if v.i.is_none() {
+        7u8
+    } else {
+        8u8
+    }
+    fail CvssError.new(.MissingMandatoryMetricV3, input.len(), code)
+}
+
+/// Parse a strict CVSS v3.0 / v3.1 Base vector from a string (zero heap allocations).
+@inline(always)
+pub fn parse_v3_base(s: str) -> BaseV3 fails { CvssError } {
+    parse_v3_base_bytes(s)?
+}
+
+// ---------------------------------------------------------------------------
+// CVSS v3.x Zero-Alloc Canonical Serializers
+// ---------------------------------------------------------------------------
+
+/// Format a [[BaseV3]] vector into `out` (exact 44 bytes, zero heap allocations).
+pub fn format_v3_base_into(b: BaseV3, mut out: [u8]) -> u64 fails { CvssError } {
+    if out.len() < 44u64 {
+        fail CvssError.buffer_too_small(0u64)
+    }
+    out[0u64] = 0x43u8  // 'C'
+    out[1u64] = 0x56u8  // 'V'
+    out[2u64] = 0x53u8  // 'S'
+    out[3u64] = 0x53u8  // 'S'
+    out[4u64] = 0x3Au8  // ':'
+    out[5u64] = 0x33u8  // '3'
+    out[6u64] = 0x2Eu8  // '.'
+    out[7u64] = (0x30u8 + b.minor_version)
+    let pos: u64 = 8u64
+    pos = put_slash_k2_v1(mut out, pos, 0x41u8, 0x56u8, v3_av_byte(b.av))?
+    pos = put_slash_k2_v1(mut out, pos, 0x41u8, 0x43u8, v3_ac_byte(b.ac))?
+    pos = put_slash_k2_v1(mut out, pos, 0x50u8, 0x52u8, v3_pr_byte(b.pr))?
+    pos = put_slash_k2_v1(mut out, pos, 0x55u8, 0x49u8, v3_ui_byte(b.ui))?
+    pos = put_slash_k1_v1(mut out, pos, 0x53u8, v3_scope_byte(b.s))?
+    pos = put_slash_k1_v1(mut out, pos, 0x43u8, v3_impact_byte(b.c))?
+    pos = put_slash_k1_v1(mut out, pos, 0x49u8, v3_impact_byte(b.i))?
+    put_slash_k1_v1(mut out, pos, 0x41u8, v3_impact_byte(b.a))?
+}
+
+/// Format a [[BaseV3]] as an owned canonical string.
+pub fn BaseV3.to_string(b: BaseV3) -> str {
+    let buf: [u8; 48] = [0u8; 48]
+    let n: u64 = format_v3_base_into(b, mut buf) catch {
+        CvssError { .. } => 0u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    out.into_str_lossy()
+}
+
+/// Format a full [[VectorV3]] in canonical FIRST / RustSec order into `out` (zero heap allocations).
+pub fn format_v3_into(v: VectorV3, mut out: [u8]) -> u64 fails { CvssError } {
+    if out.len() < 8u64 {
+        fail CvssError.buffer_too_small(0u64)
+    }
+    out[0u64] = 0x43u8
+    out[1u64] = 0x56u8
+    out[2u64] = 0x53u8
+    out[3u64] = 0x53u8
+    out[4u64] = 0x3Au8
+    out[5u64] = 0x33u8
+    out[6u64] = 0x2Eu8
+    out[7u64] = (0x30u8 + v.minor_version)
+    let pos: u64 = 8u64
+
+    // Base
+    if v.av is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x41u8, 0x56u8, v3_av_byte(m))? }
+    if v.ac is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x41u8, 0x43u8, v3_ac_byte(m))? }
+    if v.pr is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x50u8, 0x52u8, v3_pr_byte(m))? }
+    if v.ui is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x55u8, 0x49u8, v3_ui_byte(m))? }
+    if v.s is .Some(m) { pos = put_slash_k1_v1(mut out, pos, 0x53u8, v3_scope_byte(m))? }
+    if v.c is .Some(m) { pos = put_slash_k1_v1(mut out, pos, 0x43u8, v3_impact_byte(m))? }
+    if v.i is .Some(m) { pos = put_slash_k1_v1(mut out, pos, 0x49u8, v3_impact_byte(m))? }
+    if v.a is .Some(m) { pos = put_slash_k1_v1(mut out, pos, 0x41u8, v3_impact_byte(m))? }
+    // Temporal
+    if v.e is .Some(m) { pos = put_slash_k1_v1(mut out, pos, 0x45u8, v3_e_byte(m))? }
+    if v.rl is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x52u8, 0x4Cu8, v3_rl_byte(m))? }
+    if v.rc is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x52u8, 0x43u8, v3_rc_byte(m))? }
+    // Environmental Requirements (standard order: CR, IR, AR before Modified metrics)
+    if v.cr is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x43u8, 0x52u8, v3_req_byte(m))? }
+    if v.ir is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x49u8, 0x52u8, v3_req_byte(m))? }
+    if v.ar is .Some(m) { pos = put_slash_k2_v1(mut out, pos, 0x41u8, 0x52u8, v3_req_byte(m))? }
+    // Environmental Modified Base metrics
+    if v.mav is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_av_byte(x) }
+        pos = put_slash_k3_v1(mut out, pos, 0x4Du8, 0x41u8, 0x56u8, vb)?
+    }
+    if v.mac is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_ac_byte(x) }
+        pos = put_slash_k3_v1(mut out, pos, 0x4Du8, 0x41u8, 0x43u8, vb)?
+    }
+    if v.mpr is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_pr_byte(x) }
+        pos = put_slash_k3_v1(mut out, pos, 0x4Du8, 0x50u8, 0x52u8, vb)?
+    }
+    if v.mui is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_ui_byte(x) }
+        pos = put_slash_k3_v1(mut out, pos, 0x4Du8, 0x55u8, 0x49u8, vb)?
+    }
+    if v.ms is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_scope_byte(x) }
+        pos = put_slash_k2_v1(mut out, pos, 0x4Du8, 0x53u8, vb)?
+    }
+    if v.mc is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_impact_byte(x) }
+        pos = put_slash_k2_v1(mut out, pos, 0x4Du8, 0x43u8, vb)?
+    }
+    if v.mi is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_impact_byte(x) }
+        pos = put_slash_k2_v1(mut out, pos, 0x4Du8, 0x49u8, vb)?
+    }
+    if v.ma is .Some(m) {
+        let vb: u8 = match m { .NotDefined => 0x58u8, .Modified(x) => v3_impact_byte(x) }
+        pos = put_slash_k2_v1(mut out, pos, 0x4Du8, 0x41u8, vb)?
+    }
+    pos
+}
+
+/// Format a full [[VectorV3]] as an owned canonical string.
+pub fn VectorV3.to_string(v: VectorV3) -> str {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = format_v3_into(v, mut buf) catch {
+        CvssError { .. } => 0u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    out.into_str_lossy()
+}

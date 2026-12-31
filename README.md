@@ -1,0 +1,132 @@
+# `cvss_score` — Pure Blood Zero-Alloc CVSS v2.0 / v3.0 / v3.1 / v4.0 Library
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/cvss-score@v0.1.0 --name cvss_score` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation **Common Vulnerability Scoring System (CVSS)** parser,
+validator, canonical serializer, and official FIRST score/severity calculator in pure
+**Blood `v0.0.26`** with full semantic parity against [`RustSec/cvss`](https://github.com/rustsec/rustsec)
+(`cvss 3.0.0`, 19.1M+ downloads, `Apache-2.0 OR MIT`) across **CVSS v2.0, v3.0, v3.1, and v4.0**.
+
+## Capabilities & Scope
+
+- **Core Types & Rounding (`types.blood`):**
+  - `CvssVersion` (`V20`, `V30`, `V31`, `V40`), `Severity` (`None`, `Low`, `Medium`, `High`,
+    `Critical` with `Ord`, `as_str`, `code`, and case-insensitive `parse`/`parse_bytes`),
+    `Score` (`value`/`as_f64`, `tenths`, `from_tenths`, `cmp`, `roundup`,
+    `roundup_for_version`, `roundup_v2`, `roundup_v4`, zero-alloc `format_into`), and
+    zero-allocation typed errors (`CvssError`, `CvssErrorKind`).
+- **CVSS v2.0 (`v2.blood`):**
+  - All 14 Base (`AV`, `AC`, `Au`, `C`, `I`, `A`), Temporal (`E`, `RL`, `RC`), and
+    Environmental (`CDP`, `TD`, `CR`, `IR`, `AR`) metrics with exact case-sensitive parsing,
+    mandatory base metric validation, and duplicate rejection.
+  - Complete Base, Temporal, Environmental, Exploitability, Impact, and Adjusted Impact
+    equations (including FIRST unclamped intermediate adjusted temporal semantics and
+    NIST v2 severity scale).
+- **CVSS v3.0 & v3.1 (`v3.blood`):**
+  - Compact strict `BaseV3` (`parse_v3_base_bytes`, `format_v3_base_into`, `score`, `severity`)
+    and full `VectorV3` covering all 22 Base, Temporal, and Environmental metrics
+    (`parse_v3_bytes`, `format_v3_into`, `base_score`, `temporal_score`,
+    `environmental_score`, `exploitability`, `impact`, `severity`).
+  - Exact v3.0 vs v3.1 differences: `roundup_for_version` (`ceil` in v3.0 vs Appendix A
+    integer truncation in v3.1) and Modified Impact Changed Scope exponents (`^15` in v3.0 vs
+    `(miss * 0.9731 - 0.02)^13` in v3.1).
+- **CVSS v4.0 (`v4.blood`):**
+  - All 32 Base (11 mandatory), Threat (`E`), Environmental (14), and Supplemental (6,
+    including mixed-case `U:Clear/Green/Amber/Red`) metrics.
+  - `V4Nomenclature` (`CVSS-B`, `CVSS-BE`, `CVSS-BT`, `CVSS-BTE`), `MacroVectorV4`
+    (`EQ1..EQ6`), `V4Score`, complete 270-entry FIRST MacroVector lookup table (`V4_LOOKUP`),
+    and O(1) zero-allocation decomposed EQ1..EQ6 severity distance interpolation.
+- **Unified Dispatch (`cvss.blood`):**
+  - `CvssVector` (`V20`, `V30`, `V31`, `V40`) with zero-allocation `parse_bytes`,
+    `parse_bytes_range`, `format_into`, `score`, `score_f64`, `score_tenths`, `severity`,
+    `severity_str`, plus ergonomic `parse` and `to_string`.
+
+## Design Highlights
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, **0 external
+  dependencies** (`std` only) — compiles identically on native LLVM, BIR VM, and freestanding
+  `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation hot paths (`@budget(max_heap_allocs: 0)`):** `parse_bytes`,
+  `parse_bytes_range`, `parse_v2_bytes`, `parse_v3_bytes`, `parse_v3_base_bytes`,
+  `parse_v4_bytes`, all v2/v3/v4 scoring equations (including CVSS v4.0 MacroVector
+  interpolation with zero temporary strings!), and all `format_*_into` serializers pass
+  `@budget(max_heap_allocs: 0)` verification in the Blood BIR VM.
+- **Verified & fuzz-hardened:** 64 VM BIR tests across `cvss_tests.blood` and
+  `budget_property_tests.blood` porting every unit, CVE, and regression test from
+  `cvss 3.0.0`, all 270 CVSS v4.0 MacroVectors, 5 `@budget(max_heap_allocs: 0)` proofs,
+  5 `std.Tape` property tests (round-trip, `0.0 <= score <= 10.0`, severity monotonicity,
+  `temporal <= base`, permutation invariance), and 2 zero-trap fuzz suites.
+
+## Installation
+
+Add `cvss_score` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    src: "."
+    deps: [
+        Dep { name: "cvss_score", git: "https://github.com/Blood-Libs/cvss-score", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Unified Parsing, Scoring & Severity
+
+```blood
+let v3: cvss_score.CvssVector = cvss_score.parse("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")?
+assert v3.version() == .V31
+assert v3.score_f64() == 9.8
+assert v3.severity() == .Critical
+assert v3.severity_str() == "critical"
+
+let v4: cvss_score.VectorV4 = cvss_score.parse_v4(
+    "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+)?
+assert v4.score().value() == 9.3
+assert v4.score().to_string() == "9.3 (CVSS-B)"
+```
+
+### Zero-Alloc Byte Pipeline (`@budget(max_heap_allocs: 0)`)
+
+```blood
+let b: cvss_score.BaseV3 = cvss_score.parse_v3_base_bytes(
+    "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+)?
+assert b.score().tenths() == 61u16
+assert b.severity() == .Medium
+
+let buf: [u8; 64] = [0u8; 64]
+let n: u64 = cvss_score.format_v3_base_into(b, mut buf)?
+assert n == 44u64
+```
+
+## Parity & Coverage vs Upstream `cvss 3.0.0`
+
+| Capability | Upstream `cvss 3.0.0` | `cvss_score` `v0.1.0` |
+|---|---|---|
+| Unified `Cvss` dispatch (`v2.0`, `v3.0`, `v3.1`, `v4.0`) | Yes | Yes (`CvssVector`, zero-alloc) |
+| CVSS v2.0 Base + Temporal + Environmental parse/score/display | Yes | Yes (`VectorV2`, zero-alloc) |
+| CVSS v3.0 & v3.1 Base + Temporal + Environmental parse/score/display | Yes | Yes (`VectorV3` + strict `BaseV3`, zero-alloc) |
+| CVSS v3.0 vs v3.1 `roundup` & Modified Impact exponent (`^15` vs `^13`) | Yes | Yes (bit-exact IEEE-754) |
+| CVSS v4.0 all 32 metrics + Nomenclature + MacroVector EQ1..EQ6 scoring | Yes (`Vec`/`format!`) | Yes (O(1) flat table, 0 heap allocs) |
+| Qualitative `Severity` (`None`..`Critical`, NIST v2 scale, case-insensitive parse) | Yes | Yes |
+| Error payload strings (`Error { value: String }`) | Heap `String` | Zero-alloc `CvssError { kind, at, metric_code }` |
+| `serde` `Serialize` / `Deserialize` feature | Optional feature | Out of scope (pure core, zero external deps) |
+
+## Known Limitations
+
+- Optional Rust `serde` integration is intentionally omitted to keep `cvss_score`
+  dependency-free (`std` only).
+- `CvssError` carries `(kind, byte_offset, metric_code)` rather than heap-allocated offending
+  substrings so error paths remain 100% `@budget(max_heap_allocs: 0)` zero-allocation.
+
+## Credits & License
+
+- Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
+- Upstream attribution and FIRST specification references are documented in [`NOTICE.md`](NOTICE.md).

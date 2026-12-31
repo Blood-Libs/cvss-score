@@ -1,0 +1,507 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `cvss_score`.
+namespace cvss_score
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_v3_base_pipeline() -> u64 fails { CvssError } {
+    let dst: [u8; 64] = [0u8; 64]
+    let b1: BaseV3 = parse_v3_base_bytes("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")?
+    assert b1.score().tenths() == 98u16
+    assert b1.severity() == .Critical
+    let n1: u64 = format_v3_base_into(b1, mut dst)?
+    assert n1 == 44u64
+    let b1_rt: BaseV3 = parse_v3_base_bytes(dst[0u64..n1])?
+    assert b1_rt == b1
+
+    let b2: BaseV3 = parse_v3_base_bytes("CVSS:3.0/AV:P/AC:H/PR:H/UI:R/S:C/C:N/I:N/A:L")?
+    assert b2.score().tenths() == 18u16
+    assert b2.severity() == .Low
+    let n2: u64 = format_v3_base_into(b2, mut dst)?
+    assert n2 == 44u64
+
+    // Error paths must also allocate zero heap bytes
+    assert (try parse_v3_base_bytes("CVSS:3.1/AV:N/AC:L")).is_err()
+    assert (try parse_v3_base_bytes("CVSS:3.1/AV:Z/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")).is_err()
+    n1 + n2 + b1.score().tenths().to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_v3_full_pipeline() -> u64 fails { CvssError } {
+    let dst: [u8; 128] = [0u8; 128]
+    let raw: [u8] = "CVSS:3.1/AV:A/AC:H/PR:L/UI:N/S:U/C:L/I:L/A:N/E:P/RL:T/RC:R/CR:X/IR:X/AR:H/MAV:X/MAC:H/MPR:X/MUI:R/MS:C/MC:L/MI:X/MA:N"
+    let v: VectorV3 = parse_v3_bytes(raw)?
+    let bs: u16 = v.base_score().tenths()
+    let ts: u16 = v.temporal_score().tenths()
+    let es: u16 = v.environmental_score().tenths()
+    assert bs == 37u16 && ts == 33u16 && es == 35u16
+    let n: u64 = format_v3_into(v, mut dst)?
+    assert std.bytes.eq(dst[0u64..n], raw)
+    n + bs.to_u64() + ts.to_u64() + es.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_v2_pipeline() -> u64 fails { CvssError } {
+    let dst: [u8; 96] = [0u8; 96]
+    let raw: [u8] = "AV:N/AC:L/Au:N/C:N/I:N/A:C/E:F/RL:OF/RC:C/CDP:H/TD:H/CR:M/IR:M/AR:H"
+    let v: VectorV2 = parse_v2_bytes(raw)?
+    let bs: u16 = v.score().tenths()
+    let ts: u16 = v.temporal_score().tenths()
+    let es: u16 = v.environmental_score().tenths()
+    assert bs == 78u16 && ts == 64u16 && es == 92u16
+    assert v.severity() == .High
+    let n: u64 = format_v2_into(v, mut dst)?
+    assert std.bytes.eq(dst[0u64..n], raw)
+    assert (try parse_v2_bytes("AV:N/AC:L/AU:N/C:C/I:C/A:C")).is_err()
+    n + bs.to_u64() + ts.to_u64() + es.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_v4_pipeline() -> u64 fails { CvssError } {
+    let dst: [u8; 200] = [0u8; 200]
+    let raw: [u8] = "CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N/E:U/CR:L/IR:X/AR:L/MAV:A/MAC:H/MAT:N/MPR:N/MUI:P/MVC:X/MVI:N/MVA:H/MSC:N/MSI:L/MSA:S/S:N/AU:N/R:I/V:C/RE:H/U:Green"
+    let v: VectorV4 = parse_v4_bytes(raw)?
+    let sc: V4Score = v.score()
+    assert sc.nomenclature == .CvssBTE
+    assert sc.tenths() <= 100u16
+    let n: u64 = format_v4_into(v, mut dst)?
+    assert std.bytes.eq(dst[0u64..n], raw)
+
+    let mv: MacroVectorV4 = v.macro_vector()
+    let mv_buf: [u8; 8] = [0u8; 8]
+    let mn: u64 = mv.format_into(mut mv_buf)?
+    assert mn == 6u64
+
+    let sc_buf: [u8; 24] = [0u8; 24]
+    let sn: u64 = sc.format_into(mut sc_buf)?
+    assert sn >= 12u64
+    assert (try parse_v4_bytes("CVSS:4.0/AV:N/AT:N")).is_err()
+    n + mn + sn + sc.tenths().to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_unified_all_versions() -> u64 fails { CvssError } {
+    let dst: [u8; 256] = [0u8; 256]
+    let acc: u64 = 0u64
+
+    let u2: CvssVector = parse_bytes("AV:N/AC:L/Au:N/C:C/I:C/A:C")?
+    acc += u2.score_tenths().to_u64() + u2.severity().code().to_u64() + format_into(u2, mut dst)?
+
+    let u30: CvssVector = parse_bytes("CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N")?
+    acc += u30.score_tenths().to_u64() + u30.severity().code().to_u64() + format_into(u30, mut dst)?
+
+    let u31: CvssVector = parse_bytes("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H")?
+    acc += u31.score_tenths().to_u64() + u31.severity().code().to_u64() + format_into(u31, mut dst)?
+
+    let u40: CvssVector = parse_bytes("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")?
+    acc += u40.score_tenths().to_u64() + u40.severity().code().to_u64() + format_into(u40, mut dst)?
+
+    // Severity & Nomenclature parsing zero-alloc
+    assert Severity.parse_bytes("Critical")? == .Critical
+    assert V4Nomenclature.parse_bytes("CVSS-BTE")? == .CvssBTE
+
+    // Unified error paths zero-alloc
+    assert (try parse_bytes("CVSS:5.0/AV:N")).is_err()
+    assert (try parse_bytes("CSS:3.1/AV:N")).is_err()
+    assert (try parse_bytes("garbage")).is_err()
+    acc
+}
+
+test "budget_zero_alloc_v3_base_pipeline" {
+    assert proof_zero_alloc_v3_base_pipeline()? == 186u64
+}
+
+test "budget_zero_alloc_v3_full_pipeline" {
+    assert proof_zero_alloc_v3_full_pipeline()? > 200u64
+}
+
+test "budget_zero_alloc_v2_pipeline" {
+    assert proof_zero_alloc_v2_pipeline()? > 250u64
+}
+
+test "budget_zero_alloc_v4_pipeline" {
+    assert proof_zero_alloc_v4_pipeline()? > 180u64
+}
+
+test "budget_zero_alloc_unified_all_versions" {
+    assert proof_zero_alloc_unified_all_versions()? > 400u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests (Round-Trip, Bounds, Monotonicity)
+// ---------------------------------------------------------------------------
+
+priv fn tape_v3_av(mut t: std.Tape) -> V3AttackVector {
+    match t.pick(4u64) {
+        0u64 => .Physical,
+        1u64 => .Local,
+        2u64 => .Adjacent,
+        _ => .Network,
+    }
+}
+
+priv fn tape_v3_ac(mut t: std.Tape) -> V3AttackComplexity {
+    if t.pick(2u64) == 0u64 { .High } else { .Low }
+}
+
+priv fn tape_v3_pr(mut t: std.Tape) -> V3PrivilegesRequired {
+    match t.pick(3u64) {
+        0u64 => .High,
+        1u64 => .Low,
+        _ => .None,
+    }
+}
+
+priv fn tape_v3_ui(mut t: std.Tape) -> V3UserInteraction {
+    if t.pick(2u64) == 0u64 { .Required } else { .None }
+}
+
+priv fn tape_v3_scope(mut t: std.Tape) -> V3Scope {
+    if t.pick(2u64) == 0u64 { .Unchanged } else { .Changed }
+}
+
+priv fn tape_v3_impact(mut t: std.Tape) -> V3Impact {
+    match t.pick(3u64) {
+        0u64 => .None,
+        1u64 => .Low,
+        _ => .High,
+    }
+}
+
+priv fn tape_v3_base(mut t: std.Tape) -> BaseV3 {
+    BaseV3 {
+        minor_version: t.pick(2u64).to_u8(),
+        av: tape_v3_av(mut t),
+        ac: tape_v3_ac(mut t),
+        pr: tape_v3_pr(mut t),
+        ui: tape_v3_ui(mut t),
+        s: tape_v3_scope(mut t),
+        c: tape_v3_impact(mut t),
+        i: tape_v3_impact(mut t),
+        a: tape_v3_impact(mut t),
+    }
+}
+
+test "property_v3_base_roundtrip_bounds_and_severity_monotonicity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b1: BaseV3 = tape_v3_base(mut t)
+    let b2: BaseV3 = tape_v3_base(mut t)
+
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = format_v3_base_into(b1, mut buf)?
+    assert n == 44u64
+    let parsed_b: BaseV3 = parse_v3_base_bytes(buf[0u64..n])?
+    assert parsed_b == b1
+
+    let parsed_u: CvssVector = parse_bytes(buf[0u64..n])?
+    assert parsed_u.score_f64() == b1.score().value()
+
+    let s1: f64 = b1.score().value()
+    let s2: f64 = b2.score().value()
+    assert s1 >= 0.0 && s1 <= 10.0
+    assert s2 >= 0.0 && s2 <= 10.0
+
+    // Monotonicity of Severity wrt Score
+    if s1 <= s2 {
+        assert b1.severity() <= b2.severity()
+    } else {
+        assert b2.severity() <= b1.severity()
+    }
+}
+
+test "property_v3_full_roundtrip_and_temporal_le_base" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let v: VectorV3 = tape_v3_base(mut t).to_vector()
+    if t.pick(2u64) == 1u64 {
+        v.e = .Some(match t.pick(5u64) {
+            0u64 => .NotDefined,
+            1u64 => .High,
+            2u64 => .Functional,
+            3u64 => .ProofOfConcept,
+            _ => .Unproven,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.rl = .Some(match t.pick(5u64) {
+            0u64 => .NotDefined,
+            1u64 => .Unavailable,
+            2u64 => .Workaround,
+            3u64 => .TemporaryFix,
+            _ => .OfficialFix,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.rc = .Some(match t.pick(4u64) {
+            0u64 => .NotDefined,
+            1u64 => .Confirmed,
+            2u64 => .Reasonable,
+            _ => .Unknown,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.cr = .Some(match t.pick(4u64) {
+            0u64 => .NotDefined,
+            1u64 => .Low,
+            2u64 => .Medium,
+            _ => .High,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.ms = .Some(match t.pick(3u64) {
+            0u64 => .NotDefined,
+            1u64 => .Modified(.Unchanged),
+            _ => .Modified(.Changed),
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.mc = .Some(match t.pick(4u64) {
+            0u64 => .NotDefined,
+            1u64 => .Modified(.None),
+            2u64 => .Modified(.Low),
+            _ => .Modified(.High),
+        })
+    }
+
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = format_v3_into(v, mut buf)?
+    let rt: VectorV3 = parse_v3_bytes(buf[0u64..n])?
+    assert rt == v
+
+    let bs: f64 = v.base_score().value()
+    let ts: f64 = v.temporal_score().value()
+    let es: f64 = v.environmental_score().value()
+    assert bs >= 0.0 && bs <= 10.0
+    assert ts >= 0.0 && ts <= 10.0
+    assert es >= 0.0 && es <= 10.0
+    // Temporal multipliers are all <= 1.0, so temporal score never exceeds base score
+    assert ts <= bs + 0.0001
+}
+
+test "property_v2_roundtrip_bounds_and_temporal_le_base" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let v: VectorV2 = VectorV2.default()
+    v.av = .Some(match t.pick(3u64) { 0u64 => .Local, 1u64 => .AdjacentNetwork, _ => .Network })
+    v.ac = .Some(match t.pick(3u64) { 0u64 => .High, 1u64 => .Medium, _ => .Low })
+    v.au = .Some(match t.pick(3u64) { 0u64 => .Multiple, 1u64 => .Single, _ => .None })
+    v.c = .Some(match t.pick(3u64) { 0u64 => .None, 1u64 => .Partial, _ => .Complete })
+    v.i = .Some(match t.pick(3u64) { 0u64 => .None, 1u64 => .Partial, _ => .Complete })
+    v.a = .Some(match t.pick(3u64) { 0u64 => .None, 1u64 => .Partial, _ => .Complete })
+    if t.pick(2u64) == 1u64 {
+        v.e = .Some(match t.pick(5u64) {
+            0u64 => .Unproven,
+            1u64 => .ProofOfConcept,
+            2u64 => .Functional,
+            3u64 => .High,
+            _ => .NotDefined,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.rl = .Some(match t.pick(5u64) {
+            0u64 => .OfficialFix,
+            1u64 => .TemporaryFix,
+            2u64 => .Workaround,
+            3u64 => .Unavailable,
+            _ => .NotDefined,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.cdp = .Some(match t.pick(6u64) {
+            0u64 => .None,
+            1u64 => .Low,
+            2u64 => .LowMedium,
+            3u64 => .MediumHigh,
+            4u64 => .High,
+            _ => .NotDefined,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.td = .Some(match t.pick(5u64) {
+            0u64 => .None,
+            1u64 => .Low,
+            2u64 => .Medium,
+            3u64 => .High,
+            _ => .NotDefined,
+        })
+    }
+
+    let buf: [u8; 96] = [0u8; 96]
+    let n: u64 = format_v2_into(v, mut buf)?
+    let rt: VectorV2 = parse_v2_bytes(buf[0u64..n])?
+    assert rt == v
+
+    let u: CvssVector = parse_bytes(buf[0u64..n])?
+    assert u.version() == .V20
+    assert u.score_f64() == v.score().value()
+
+    let bs: f64 = v.score().value()
+    let ts: f64 = v.temporal_score().value()
+    let es: f64 = v.environmental_score().value()
+    assert bs >= 0.0 && bs <= 10.0
+    assert ts >= 0.0 && ts <= 10.0
+    assert es >= 0.0 && es <= 10.0
+    assert ts <= bs + 0.0001
+}
+
+priv fn tape_v4_impact(mut t: std.Tape) -> V4Impact {
+    match t.pick(3u64) { 0u64 => .None, 1u64 => .Low, _ => .High }
+}
+
+priv fn tape_v4_vector(mut t: std.Tape) -> VectorV4 {
+    let v: VectorV4 = VectorV4.default()
+    v.av = .Some(match t.pick(4u64) { 0u64 => .Physical, 1u64 => .Local, 2u64 => .Adjacent, _ => .Network })
+    v.ac = .Some(if t.pick(2u64) == 0u64 { .High } else { .Low })
+    v.at = .Some(if t.pick(2u64) == 0u64 { .Present } else { .None })
+    v.pr = .Some(match t.pick(3u64) { 0u64 => .High, 1u64 => .Low, _ => .None })
+    v.ui = .Some(match t.pick(3u64) { 0u64 => .Active, 1u64 => .Passive, _ => .None })
+    v.vc = .Some(tape_v4_impact(mut t))
+    v.vi = .Some(tape_v4_impact(mut t))
+    v.va = .Some(tape_v4_impact(mut t))
+    v.sc = .Some(tape_v4_impact(mut t))
+    v.si = .Some(tape_v4_impact(mut t))
+    v.sa = .Some(tape_v4_impact(mut t))
+    if t.pick(2u64) == 1u64 {
+        v.e = .Some(match t.pick(4u64) {
+            0u64 => .NotDefined,
+            1u64 => .Unreported,
+            2u64 => .ProofOfConcept,
+            _ => .Attacked,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.cr = .Some(match t.pick(4u64) { 0u64 => .NotDefined, 1u64 => .Low, 2u64 => .Medium, _ => .High })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.msi = .Some(match t.pick(5u64) {
+            0u64 => .NotDefined,
+            1u64 => .Negligible,
+            2u64 => .Low,
+            3u64 => .High,
+            _ => .Safety,
+        })
+    }
+    if t.pick(2u64) == 1u64 {
+        v.u = .Some(match t.pick(5u64) {
+            0u64 => .NotDefined,
+            1u64 => .Clear,
+            2u64 => .Green,
+            3u64 => .Amber,
+            _ => .Red,
+        })
+    }
+    v
+}
+
+test "property_v4_roundtrip_bounds_and_severity_monotonicity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let v1: VectorV4 = tape_v4_vector(mut t)
+    let v2: VectorV4 = tape_v4_vector(mut t)
+
+    let buf: [u8; 200] = [0u8; 200]
+    let n: u64 = format_v4_into(v1, mut buf)?
+    let rt: VectorV4 = parse_v4_bytes(buf[0u64..n])?
+    assert rt == v1
+
+    let u: CvssVector = parse_bytes(buf[0u64..n])?
+    assert u.version() == .V40
+    assert u.score_f64() == v1.score().value()
+
+    let s1: f64 = v1.score().value()
+    let s2: f64 = v2.score().value()
+    assert s1 >= 0.0 && s1 <= 10.0
+    assert s2 >= 0.0 && s2 <= 10.0
+    if s1 <= s2 {
+        assert v1.severity() <= v2.severity()
+    } else {
+        assert v2.severity() <= v1.severity()
+    }
+}
+
+test "property_v3_metric_reordering_invariance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b: BaseV3 = tape_v3_base(mut t)
+    let canonical: str = b.to_string()
+    let prefix: str = if b.minor_version == 0u8 { "CVSS:3.0" } else { "CVSS:3.1" }
+    // Reverse order of the 8 base metrics
+    let reversed: str = "$prefix/A:${b.a.as_str()}/I:${b.i.as_str()}/C:${b.c.as_str()}/S:${b.s.as_str()}/UI:${b.ui.as_str()}/PR:${b.pr.as_str()}/AC:${b.ac.as_str()}/AV:${b.av.as_str()}"
+    let v_rev: VectorV3 = parse_v3(reversed)?
+    assert v_rev.to_string() == canonical
+    assert v_rev.score().value() == b.score().value()
+    assert v_rev.severity() == b.severity()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (Arbitrary & Mutated Byte Streams)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_all_parsers_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let alphabet: [u8; 32] = [
+        0x43u8, 0x56u8, 0x53u8, 0x3Au8, 0x2Fu8, 0x2Eu8, 0x32u8, 0x33u8,
+        0x34u8, 0x30u8, 0x31u8, 0x41u8, 0x50u8, 0x52u8, 0x55u8, 0x49u8,
+        0x4Eu8, 0x4Cu8, 0x48u8, 0x58u8, 0x4Du8, 0x45u8, 0x54u8, 0x4Fu8,
+        0x46u8, 0x44u8, 0x75u8, 0x61u8, 0x20u8, 0x0Au8, 0x00u8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(32u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let r_all: Result<CvssVector, CvssError> = try parse_bytes(sl)
+    let _ = try parse_v2_bytes(sl)
+    let _ = try parse_v3_bytes(sl)
+    let _ = try parse_v3_base_bytes(sl)
+    let _ = try parse_v4_bytes(sl)
+    let _ = try Severity.parse_bytes(sl)
+    let _ = try V4Nomenclature.parse_bytes(sl)
+
+    if r_all is .Ok(vec) {
+        let s: f64 = vec.score_f64()
+        assert s >= 0.0 && s <= 10.0
+        let dst: [u8; 256] = [0u8; 256]
+        let n: u64 = format_into(vec, mut dst)?
+        assert n > 0u64
+    }
+    assert sl.len() == len
+}
+
+test "fuzz_mutated_valid_vectors_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 256] = [0u8; 256]
+    let kind: u64 = t.pick(3u64)
+    let n: u64 = if kind == 0u64 {
+        let b: BaseV3 = tape_v3_base(mut t)
+        format_v3_base_into(b, mut buf)?
+    } else if kind == 1u64 {
+        let v4: VectorV4 = tape_v4_vector(mut t)
+        format_v4_into(v4, mut buf)?
+    } else {
+        let v2: VectorV2 = parse_v2("AV:N/AC:L/Au:N/C:P/I:P/A:P/E:F/RL:OF/RC:C")?
+        format_v2_into(v2, mut buf)?
+    }
+    assert n > 0u64
+    // Mutate 1..=2 bytes and optionally truncate
+    let idx: u64 = t.pick(n)
+    buf[idx] = t.pick(256u64).to_u8()
+    let cut: u64 = t.pick(n + 1u64)
+    let sl: [u8] = buf[0u64..cut]
+    let r: Result<CvssVector, CvssError> = try parse_bytes(sl)
+    if r is .Ok(vec) {
+        let sc: f64 = vec.score_f64()
+        assert sc >= 0.0 && sc <= 10.0
+        let out: [u8; 256] = [0u8; 256]
+        let m: u64 = format_into(vec, mut out)?
+        assert m > 0u64
+    }
+    assert cut <= n
+}

@@ -1,0 +1,180 @@
+/// Unified version-dispatching CVSS vector (`CvssVector`: v2.0, v3.0, v3.1, v4.0),
+/// zero-allocation `parse_bytes` / `parse_bytes_range` / `format_into`, and ergonomic
+/// string helpers (`parse`, `to_string`, `severity_str`).
+///
+/// Full semantic parity with `RustSec/cvss` `3.0.0` (`Cvss` enum in `src/lib.rs`).
+namespace cvss_score
+
+// ---------------------------------------------------------------------------
+// Unified CVSS Vector Enum
+// ---------------------------------------------------------------------------
+
+/// A parsed CVSS vector across all supported versions (v2.0, v3.0, v3.1, v4.0).
+@derive(Copy, Eq, Hash, Show)
+pub enum CvssVector {
+    /// CVSS v2.0 vector.
+    V20(VectorV2)
+    /// CVSS v3.0 vector.
+    V30(VectorV3)
+    /// CVSS v3.1 vector.
+    V31(VectorV3)
+    /// CVSS v4.0 vector.
+    V40(VectorV4)
+}
+
+/// Return the [[CvssVersion]] of this vector.
+@inline(always)
+pub fn CvssVector.version(v: CvssVector) -> CvssVersion {
+    match v {
+        .V20(_) => .V20,
+        .V30(_) => .V30,
+        .V31(_) => .V31,
+        .V40(_) => .V40,
+    }
+}
+
+/// Calculate the primary numeric [[Score]] (`0.0..=10.0`) of this CVSS vector.
+@inline(always)
+pub fn CvssVector.score(v: CvssVector) -> Score {
+    match v {
+        .V20(vec) => vec.score(),
+        .V30(vec) => vec.score(),
+        .V31(vec) => vec.score(),
+        .V40(vec) => Score.new(vec.score().raw),
+    }
+}
+
+/// Calculate the primary score as an `f64` (parity with `cvss::Cvss::score`).
+@inline(always)
+pub fn CvssVector.score_f64(v: CvssVector) -> f64 {
+    v.score().raw
+}
+
+/// Calculate the primary score quantized to integer tenths (`0..=100`).
+@inline(always)
+pub fn CvssVector.score_tenths(v: CvssVector) -> u16 {
+    v.score().tenths()
+}
+
+/// Calculate the qualitative [[Severity]] of this CVSS vector (parity with `cvss::Cvss::severity`).
+@inline(always)
+pub fn CvssVector.severity(v: CvssVector) -> Severity {
+    match v {
+        .V20(vec) => vec.severity(),
+        .V30(vec) => vec.severity(),
+        .V31(vec) => vec.severity(),
+        .V40(vec) => vec.severity(),
+    }
+}
+
+/// Return the canonical lowercase severity string (`"none"`, `"low"`, `"medium"`, `"high"`, `"critical"`).
+@inline(always)
+pub fn CvssVector.severity_str(v: CvssVector) -> str {
+    v.severity().as_str()
+}
+
+// ---------------------------------------------------------------------------
+// Unified Zero-Alloc Parser (Parity with `cvss::Cvss::from_str`)
+// ---------------------------------------------------------------------------
+
+/// Parse any CVSS vector (v2.0, v3.0, v3.1, or v4.0) from `data[start..end]` with
+/// zero heap allocations.
+pub fn parse_bytes_range(data: [u8], start: u64, end: u64) -> CvssVector fails { CvssError } {
+    if start >= end {
+        fail CvssError.at_pos(.InvalidComponent, start)
+    }
+
+    // Match `Cvss::from_str`: require '/' separating the first component.
+    let slash: u64 = start
+    while slash < end && data[slash] != 0x2Fu8 {
+        slash += 1u64
+    }
+    if slash == end {
+        fail CvssError.at_pos(.InvalidComponent, start)
+    }
+
+    // Require ':' inside the first component [start..slash].
+    let colon: u64 = start
+    while colon < slash && data[colon] != 0x3Au8 {
+        colon += 1u64
+    }
+    if colon == slash {
+        fail CvssError.at_pos(.InvalidComponent, start)
+    }
+
+    // Look for '.' in version part [colon+1..slash].
+    let vs: u64 = colon + 1u64
+    let dot: u64 = vs
+    while dot < slash && data[dot] != 0x2Eu8 {
+        dot += 1u64
+    }
+    if dot == slash {
+        // No dotted version -> dispatch to CVSS v2.0 (matching `cvss 3.0.0`)
+        return .V20(parse_v2_bytes_range(data, start, end)?)
+    }
+
+    // Must have exact prefix "CVSS"
+    if (colon - start) != 4u64
+        || data[start] != 0x43u8
+        || data[start + 1u64] != 0x56u8
+        || data[start + 2u64] != 0x53u8
+        || data[start + 3u64] != 0x53u8
+    {
+        fail CvssError.at_pos(.InvalidPrefix, start)
+    }
+
+    let major_len: u64 = dot - vs
+    let minor_len: u64 = slash - (dot + 1u64)
+    if major_len == 1u64 && minor_len == 1u64 {
+        let maj: u8 = data[vs]
+        let min: u8 = data[dot + 1u64]
+        if maj == 0x33u8 && min == 0x30u8 {
+            return .V30(parse_v3_bytes_range(data, start, end)?)
+        }
+        if maj == 0x33u8 && min == 0x31u8 {
+            return .V31(parse_v3_bytes_range(data, start, end)?)
+        }
+        if maj == 0x34u8 && min == 0x30u8 {
+            return .V40(parse_v4_bytes_range(data, start, end)?)
+        }
+    }
+
+    fail CvssError.at_pos(.UnsupportedVersion, vs)
+}
+
+/// Parse any CVSS vector (v2.0, v3.0, v3.1, or v4.0) from a byte slice with zero heap allocations.
+@inline(always)
+pub fn parse_bytes(input: [u8]) -> CvssVector fails { CvssError } {
+    parse_bytes_range(input, 0u64, input.len())?
+}
+
+/// Parse any CVSS vector (v2.0, v3.0, v3.1, or v4.0) from a string (zero heap allocations).
+@inline(always)
+pub fn parse(s: str) -> CvssVector fails { CvssError } {
+    parse_bytes_range(s, 0u64, s.len())?
+}
+
+// ---------------------------------------------------------------------------
+// Unified Zero-Alloc Canonical Serializer
+// ---------------------------------------------------------------------------
+
+/// Format any [[CvssVector]] into `out` in canonical FIRST / RustSec order (zero heap allocations).
+@inline(always)
+pub fn format_into(v: CvssVector, mut out: [u8]) -> u64 fails { CvssError } {
+    match v {
+        .V20(vec) => format_v2_into(vec, mut out)?,
+        .V30(vec) => format_v3_into(vec, mut out)?,
+        .V31(vec) => format_v3_into(vec, mut out)?,
+        .V40(vec) => format_v4_into(vec, mut out)?,
+    }
+}
+
+/// Format any [[CvssVector]] as an owned canonical string.
+pub fn CvssVector.to_string(v: CvssVector) -> str {
+    match v {
+        .V20(vec) => vec.to_string(),
+        .V30(vec) => vec.to_string(),
+        .V31(vec) => vec.to_string(),
+        .V40(vec) => vec.to_string(),
+    }
+}

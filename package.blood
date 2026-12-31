@@ -1,0 +1,12 @@
+/// Pure Blood zero-allocation CVSS (Common Vulnerability Scoring System) v2.0,
+/// v3.0, v3.1, and v4.0 parser, validator, canonical serializer, and official
+/// FIRST score/severity calculator with full semantic parity against
+/// `RustSec/cvss` `3.0.0`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "cvss_score"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
