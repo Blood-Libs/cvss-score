@@ -1,0 +1,26 @@
+# cvss-score (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep FIRST CVSS v2.0, v3.0, v3.1 & v4.0 vector parser, scorer & serializer: all 270 v4.0 MacroVectors + EQ1..EQ6, @budget(max_heap_allocs: 0) & 100% RustSec cvss 3.0.0 parity
+
+- Version: v0.1.0
+- Package name: cvss_score
+- Install: `blood pkg add github:Blood-Libs/cvss-score@v0.1.0 --name cvss_score`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/cvss-score
+- Docs: https://blood-libs.github.io/cvss-score/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.700 ms vs Rust 7.177 ms (10.25x Rust/Blood)
+- WASM32: Blood 0.825 ms vs Rust 11.39 ms
+- Native ELF: Blood 183.4 KiB vs Rust 389.2 KiB (-53%)
+- Peak RSS: Blood 1900 KiB vs Rust 2836 KiB (-33%)
+
+## Modules (5 source files, 6148 LOC, 22 pub fn)
+- `cvss.blood` (180 LOC, 4 pub fn, 1 pub types)
+- `types.blood` (516 LOC, 3 pub fn, 6 pub types)
+- `v2.blood` (1023 LOC, 4 pub fn, 12 pub types)
+- `v3.blood` (1442 LOC, 7 pub fn, 14 pub types)
+- `v4.blood` (1763 LOC, 4 pub fn, 26 pub types)
